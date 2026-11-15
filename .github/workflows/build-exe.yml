@@ -17,21 +17,27 @@ jobs:
           python-version: '3.12'
 
       - name: 安装打包依赖
-        run: pip install --no-cache-dir pyinstaller requests websocket-client
+        run: pip install --no-cache-dir pyinstaller requests websocket-client customtkinter
 
-      - name: PyInstaller 单文件打包
+      - name: PyInstaller 单文件打包（无控制台 GUI）
         run: >
-          pyinstaller --onefile --console --clean
+          pyinstaller --onefile --noconsole --clean
           --name WorkBuddyDaily
+          --collect-all customtkinter
           --hidden-import workbuddy_daily
           --hidden-import workbuddy_login
           launcher.py
 
-      - name: 冒烟测试（无凭据也应能出菜单并正常退出）
+      - name: 冒烟测试（auto 无凭据应写日志并返回 1）
         shell: pwsh
         run: |
-          "0`n" | & .\dist\WorkBuddyDaily.exe
-          if ($LASTEXITCODE -ne 0) { Write-Host "退出码: $LASTEXITCODE"; exit $LASTEXITCODE }
+          & .\dist\WorkBuddyDaily.exe auto
+          $code = $LASTEXITCODE
+          Write-Host "auto 退出码: $code"
+          if ($code -ne 1) { exit 1 }
+          $logs = Get-ChildItem "dist\data\logs" -ErrorAction SilentlyContinue
+          if (-not $logs) { Write-Host "未生成日志目录"; exit 1 }
+          Get-Content $logs[0].FullName -Encoding UTF8
 
       - name: 上传 exe
         uses: actions/upload-artifact@v4
