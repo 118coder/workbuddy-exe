@@ -218,7 +218,12 @@ def main():
         choice = safe_input("请选择: ") or "0"
 
     try:
-        if choice == "1":
+        if choice in ("1", "3") and n == 0:
+            log("")
+            log("❌ 还没有配置任何账号，没法开始")
+            log("   👉 回到主菜单选 2，用短信验证码登录，成功后自动保存凭据")
+            log("      （或手工编辑 data\\tokens.txt，每行一个：手机号:AT:RT）")
+        elif choice == "1":
             log("")
             run_daily()
         elif choice == "2":
