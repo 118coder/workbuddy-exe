@@ -1,0 +1,41 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装打包依赖
+        run: pip install --no-cache-dir pyinstaller requests websocket-client
+
+      - name: PyInstaller 单文件打包
+        run: >
+          pyinstaller --onefile --console --clean
+          --name WorkBuddyDaily
+          --hidden-import workbuddy_daily
+          --hidden-import workbuddy_login
+          launcher.py
+
+      - name: 冒烟测试（无凭据也应能出菜单并正常退出）
+        shell: pwsh
+        run: |
+          "0`n" | & .\dist\WorkBuddyDaily.exe
+          if ($LASTEXITCODE -ne 0) { Write-Host "退出码: $LASTEXITCODE"; exit $LASTEXITCODE }
+
+      - name: 上传 exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkBuddyDaily-windows-x64
+          path: dist/WorkBuddyDaily.exe
+          if-no-files-found: error
