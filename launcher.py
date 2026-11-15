@@ -875,7 +875,9 @@ def main():
     elif mode == "auto":
         cli_auto()
     elif mode == "selftest":
-        run_gui(argv[1] if len(argv) > 1 else None)
+        arg = argv[1] if len(argv) > 1 else None
+        alias = {"signin": "签到", "accounts": "账号", "settings": "设置", "help": "帮助"}
+        run_gui(alias.get(arg, arg))
     elif mode in ("", "--gui"):
         run_gui()
     else:
