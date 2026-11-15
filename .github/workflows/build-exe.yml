@@ -28,11 +28,17 @@ jobs:
           --hidden-import workbuddy_login
           launcher.py
 
-      - name: 冒烟测试（auto 无凭据应写日志并返回 1）
+      - name: 冒烟测试（GUI 启动 + auto 无凭据返回 1）
         shell: pwsh
         run: |
-          & .\dist\WorkBuddyDaily.exe auto
-          $code = $LASTEXITCODE
+          $g = Start-Process -FilePath ".\dist\WorkBuddyDaily.exe" -PassThru
+          Start-Sleep -Seconds 6
+          if ($g.HasExited) { Write-Host "GUI 启动即退出，崩溃"; exit 1 }
+          Write-Host "GUI 进程存活正常，关闭"
+          Stop-Process -Id $g.Id -Force
+
+          $p = Start-Process -FilePath ".\dist\WorkBuddyDaily.exe" -ArgumentList "auto" -Wait -PassThru
+          $code = $p.ExitCode
           Write-Host "auto 退出码: $code"
           if ($code -ne 1) { exit 1 }
           $logs = Get-ChildItem "dist\data\logs" -ErrorAction SilentlyContinue
