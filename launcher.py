@@ -9,9 +9,11 @@ WorkBuddy 签到工具（国内版）· 图形界面版
   避免单文件 exe 临时解压目录问题（RT 轮换结果不会丢）
 · 签到/续期任务在独立子进程里跑（本 exe 的 worker 模式），
   与控制台版行为一致，日志流式回显到界面
+· 数据目录默认在 exe 同级 data\\，可自定义：
+    界面「设置」页更改，或 exe 旁放 data.ini（内容：DATA_DIR=D:\\WorkBuddyData）
 · CLI:
     (无参数)                      打开图形界面
-    auto                          无界面直接签到（任务计划用），日志写 data\\logs\\
+    auto                          无界面直接签到（任务计划用），日志写数据目录 logs\\
     worker --task daily|refresh   内部：由 GUI 调起，输出走 stdout
     selftest [签到|账号|设置|帮助] 开发：预填演示数据，用于界面检查
 """
@@ -21,6 +23,7 @@ import re
 import json
 import time
 import queue
+import shutil
 import threading
 import subprocess
 
@@ -31,15 +34,56 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, BASE_DIR)
 
-DATA_DIR = os.path.join(BASE_DIR, "data")
-LOG_DIR = os.path.join(DATA_DIR, "logs")
-TOKENS_FILE = os.path.join(DATA_DIR, "tokens.txt")
-SETTINGS_FILE = os.path.join(DATA_DIR, "settings.txt")
-LAST_RUN_FILE = os.path.join(DATA_DIR, "last_run.json")
-os.makedirs(DATA_DIR, exist_ok=True)
+DATA_INI = os.path.join(BASE_DIR, "data.ini")  # 数据目录指针文件（必须和 exe 放一起）
+DATA_DIR = ""          # 由 resolve_data_dir() 填充（GUI/worker/auto 共用同一规则）
+LOG_DIR = ""
+TOKENS_FILE = ""
+SETTINGS_FILE = ""
+LAST_RUN_FILE = ""
+DATA_DIR_WARNING = ""
+
+
+def resolve_data_dir():
+    """确定数据目录：环境变量 WORKBUDDY_STATE_DIR > data.ini > exe 同级 data\\"""
+    global DATA_DIR, LOG_DIR, TOKENS_FILE, SETTINGS_FILE, LAST_RUN_FILE, DATA_DIR_WARNING
+    custom = os.environ.get("WORKBUDDY_STATE_DIR", "").strip()
+    if not custom:
+        try:
+            with open(DATA_INI, encoding="utf-8-sig") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, _, v = s.partition("=")
+                    if k.strip().upper() == "DATA_DIR" and v.strip():
+                        custom = os.path.expandvars(v.strip().strip('"'))
+                        break
+        except OSError:
+            pass
+    target = custom or os.path.join(BASE_DIR, "data")
+    if not os.path.isabs(target):
+        target = os.path.join(BASE_DIR, target)
+    DATA_DIR_WARNING = ""
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as e:
+        DATA_DIR_WARNING = "数据目录不可用（%s），已回退到默认位置" % str(e)[:40]
+        target = os.path.join(BASE_DIR, "data")
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError:
+            pass
+    DATA_DIR = target
+    LOG_DIR = os.path.join(target, "logs")
+    TOKENS_FILE = os.path.join(target, "tokens.txt")
+    SETTINGS_FILE = os.path.join(target, "settings.txt")
+    LAST_RUN_FILE = os.path.join(target, "last_run.json")
+
+
+resolve_data_dir()
 
 APP_NAME = "WorkBuddy 签到工具"
-APP_VER = "v2.0"
+APP_VER = "v2.1"
 
 # ── 设计令牌（ui-ux-pro-max 设计系统：Flat / 深色 / 青色主色）──
 C_BG = "#0F172A"          # 窗口底色
@@ -166,6 +210,54 @@ def upsert_token_line(phone, env_line):
     return replaced
 
 
+def change_data_dir(new_dir, move_old):
+    """切换数据目录并更新 data.ini；move_old 时迁移旧数据（冲突改名 .bak 不覆盖）"""
+    new_dir = new_dir.strip().strip('"')
+    if not new_dir:
+        return False, "路径为空"
+    if not os.path.isabs(new_dir):
+        return False, "请选择绝对路径（例如 D:\\WorkBuddyData）"
+    new_dir = os.path.normpath(os.path.expandvars(new_dir))
+    old = DATA_DIR
+    if new_dir.lower() == old.lower():
+        return False, "和当前目录相同"
+    try:
+        os.makedirs(new_dir, exist_ok=True)
+        probe = os.path.join(new_dir, ".wb-write-test")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        return False, "新目录不可写: %s" % str(e)[:60]
+
+    try:
+        with open(DATA_INI, "w", encoding="utf-8") as f:
+            f.write("# WorkBuddy 签到工具 · 数据目录指针（本文件必须和 exe 放在一起）\n"
+                    "# 支持任意盘符与环境变量（如 %USERPROFILE%），例如：\n"
+                    "# DATA_DIR=D:\\WorkBuddyData\n"
+                    "DATA_DIR=" + new_dir + "\n")
+    except OSError as e:
+        return False, "无法写入 data.ini（exe 所在目录只读？）: %s" % str(e)[:50]
+
+    moved, conflict = 0, 0
+    if move_old and os.path.isdir(old) and old.lower() != new_dir.lower():
+        for name in os.listdir(old):
+            src = os.path.join(old, name)
+            dst = os.path.join(new_dir, name)
+            try:
+                if os.path.exists(dst):
+                    shutil.move(src, dst + ".bak-" + time.strftime("%Y%m%d%H%M%S"))
+                    conflict += 1
+                else:
+                    shutil.move(src, dst)
+                moved += 1
+            except (OSError, shutil.Error):
+                pass
+    resolve_data_dir()
+    extra = "，同名冲突的旧文件已改名为 .bak" if conflict else ""
+    return True, "已切换到 %s（迁移 %d 项%s）" % (DATA_DIR, moved, extra)
+
+
 def save_last_run(ok, note):
     try:
         with open(LAST_RUN_FILE, "w", encoding="utf-8") as f:
@@ -269,6 +361,64 @@ def run_gui(selftest_page=None):
         def flush(self):
             pass
 
+    class ChangeDirConfirm(ctk.CTkToplevel):
+        """更改数据目录的确认弹窗：移动旧数据 / 留空开始 / 取消"""
+        def __init__(self, master, new_dir, on_done):
+            super().__init__(master)
+            self.new_dir, self.on_done = new_dir, on_done
+            self.title("更改数据目录")
+            self.geometry("520x280")
+            self.resizable(False, False)
+            self.configure(fg_color=C_CARD)
+            self.transient(master)
+            self.after(120, self._grab)
+
+            ctk.CTkLabel(self, text="更改数据目录",
+                         font=ctk.CTkFont(family=FONT, size=16, weight="bold"),
+                         text_color=C_FG).pack(padx=24, pady=(20, 4), anchor="w")
+            ctk.CTkLabel(self, text="新目录：%s\n\n旧数据（凭据/配置/日志）要一起移过去吗？\n"
+                                    "不移的话新目录会从空白开始（exe 旁旧目录保留不动）。" % new_dir,
+                         wraplength=460, justify="left",
+                         font=ctk.CTkFont(family=FONT, size=12),
+                         text_color=C_FG_DIM).pack(padx=24, pady=(0, 14), anchor="w")
+            row = ctk.CTkFrame(self, fg_color="transparent")
+            row.pack(fill="x", padx=24, pady=(0, 16))
+            self._btns = []
+            b1 = ctk.CTkButton(row, text="移动旧数据并切换", height=40, corner_radius=10,
+                               font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
+                               fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
+                               text_color=C_ON_PRIMARY, command=lambda: self._apply(True))
+            b1.pack(side="left")
+            b2 = ctk.CTkButton(row, text="切换（留空开始）", height=40, corner_radius=10,
+                               font=ctk.CTkFont(family=FONT, size=13),
+                               fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
+                               command=lambda: self._apply(False))
+            b2.pack(side="left", padx=(10, 0))
+            b3 = ctk.CTkButton(row, text="取消", height=40, width=80, corner_radius=10,
+                               fg_color="transparent", border_width=1, border_color=C_BORDER,
+                               hover_color=C_MUTED, text_color=C_FG_DIM,
+                               command=self.destroy)
+            b3.pack(side="right")
+            self._btns = [b1, b2, b3]
+            self.bind("<Escape>", lambda e: self.destroy())
+
+        def _grab(self):
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+
+        def _apply(self, move):
+            for b in self._btns:
+                b.configure(state="disabled")
+            work = lambda: change_data_dir(self.new_dir, move)
+
+            def run():
+                ok, msg = work()
+                self.after(0, lambda: (self.on_done(msg, ok), self.destroy()))
+
+            threading.Thread(target=run, daemon=True).start()
+
     class SmsDialog(ctk.CTkToplevel):
         """短信验证码登录弹窗"""
         def __init__(self, master, on_saved):
@@ -286,7 +436,7 @@ def run_gui(selftest_page=None):
             ctk.CTkLabel(self, text="添加账号（短信验证码登录）",
                          font=ctk.CTkFont(family=FONT, size=16, weight="bold"),
                          text_color=C_FG).pack(padx=24, pady=(20, 2), anchor="w")
-            ctk.CTkLabel(self, text="凭据保存到 data\\tokens.txt，同手机号自动覆盖",
+            ctk.CTkLabel(self, text="凭据保存到数据目录的 tokens.txt，同手机号自动覆盖",
                          font=ctk.CTkFont(family=FONT, size=12),
                          text_color=C_FG_DIM).pack(padx=24, pady=(0, 12), anchor="w")
 
@@ -545,7 +695,10 @@ def run_gui(selftest_page=None):
 
         def _refresh_status(self):
             n = len(read_token_lines())
-            self._acc_label.configure(text="已配置账号：%d 个\n数据目录：data\\\n凭据：tokens.txt" % n)
+            if hasattr(self, "_datadir_label"):
+                self._refresh_data_dir_ui()
+            else:
+                self._acc_label.configure(text="已配置账号：%d 个" % n)
             last = load_last_run()
             if self._running:
                 self._status_main.configure(text="任务运行中…", text_color=C_WARN_FG)
@@ -717,15 +870,39 @@ def run_gui(selftest_page=None):
             page.grid(row=0, column=0, sticky="nsew")
             page.grid_columnconfigure(0, weight=1)
 
+            # ── 数据目录卡 ──
+            dcard = ctk.CTkFrame(page, fg_color=C_CARD, corner_radius=10)
+            dcard.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+            dcard.grid_columnconfigure(0, weight=1)
+            head = ctk.CTkFrame(dcard, fg_color="transparent")
+            head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 0))
+            ctk.CTkLabel(head, text="数据目录", font=ctk.CTkFont(family=FONT, size=15, weight="bold"),
+                         text_color=C_FG).pack(side="left")
+            self._btn_dirc = ctk.CTkButton(head, text="更改…", width=100, height=34, corner_radius=8,
+                                           font=ctk.CTkFont(family=FONT, size=12),
+                                           fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
+                                           command=self._pick_data_dir)
+            self._btn_dirc.pack(side="right")
+            self._datadir_label = ctk.CTkLabel(dcard, text="", justify="left", anchor="w",
+                                               wraplength=620, font=ctk.CTkFont(family=FONT, size=12),
+                                               text_color=C_FG_DIM)
+            self._datadir_label.grid(row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 0))
+            ctk.CTkLabel(dcard, text="tokens、配置、日志都存在这里；可放任意盘符（如 D:\\WorkBuddyData）。"
+                                     "切换时可选自动迁移旧数据，指针保存在 exe 旁 data.ini。",
+                         justify="left", anchor="w", wraplength=620,
+                         font=ctk.CTkFont(family=FONT, size=11),
+                         text_color=C_FG_DIM).grid(row=2, column=0, columnspan=2, sticky="w",
+                                                   padx=18, pady=(2, 14))
+
             ctk.CTkLabel(page, text="推送与通知（可选）",
                          font=ctk.CTkFont(family=FONT, size=18, weight="bold"),
-                         text_color=C_FG).grid(row=0, column=0, sticky="w", pady=(0, 4))
+                         text_color=C_FG).grid(row=1, column=0, sticky="w", pady=(4, 4))
             ctk.CTkLabel(page, text="填好并保存后，每次任务结束会把结果推送到你的手机；全都不填也完全不影响签到。",
                          font=ctk.CTkFont(family=FONT, size=12),
-                         text_color=C_FG_DIM).grid(row=1, column=0, sticky="w", pady=(0, 12))
+                         text_color=C_FG_DIM).grid(row=2, column=0, sticky="w", pady=(0, 12))
 
             card = ctk.CTkFrame(page, fg_color=C_CARD, corner_radius=10)
-            card.grid(row=2, column=0, sticky="ew")
+            card.grid(row=3, column=0, sticky="ew")
             card.grid_columnconfigure(1, weight=1)
             self._set_vars = {}
             rows = (("PUSHPLUS_TOKEN", "PushPlus Token", "pushplus.plus 的推送 token"),
@@ -766,11 +943,33 @@ def run_gui(selftest_page=None):
                           border_color=C_BORDER, hover_color=C_MUTED, text_color=C_FG_DIM,
                           command=lambda: open_text_file(SETTINGS_FILE)).pack(side="left", padx=(10, 0))
 
-            self._settings_msg = ctk.CTkLabel(page, text="", text_color=C_OK_FG,
-                                              font=ctk.CTkFont(family=FONT, size=12))
-            self._settings_msg.grid(row=3, column=0, sticky="w", pady=(8, 0))
+            self._settings_msg = ctk.CTkLabel(page, text="", text_color=C_OK_FG, justify="left",
+                                              wraplength=620, font=ctk.CTkFont(family=FONT, size=12))
+            self._settings_msg.grid(row=4, column=0, sticky="w", pady=(8, 0))
             self._load_settings()
+            self._refresh_data_dir_ui()
             return page
+
+        def _refresh_data_dir_ui(self):
+            self._datadir_label.configure(
+                text=("⚠ " + DATA_DIR_WARNING + "\n当前：" if DATA_DIR_WARNING else "当前：") + DATA_DIR,
+                text_color=(C_WARN_FG if DATA_DIR_WARNING else C_FG_DIM))
+            self._acc_label.configure(
+                text="已配置账号：%d 个\n数据目录：\n%s" % (len(read_token_lines()), DATA_DIR))
+
+        def _pick_data_dir(self):
+            if self._running:
+                self._settings_msg.configure(text="⚠ 任务运行中，等任务结束后再更改数据目录",
+                                             text_color=C_WARN_FG)
+                return
+            from tkinter import filedialog
+            init = DATA_DIR if os.path.isdir(DATA_DIR) else BASE_DIR
+            chosen = filedialog.askdirectory(parent=self, title="选择数据目录",
+                                             initialdir=init, mustexist=False)
+            if not chosen:
+                return
+            ChangeDirConfirm(self, chosen, on_done=lambda msg, ok: self._settings_msg.configure(
+                text=msg, text_color=(C_OK_FG if ok else "#FCA5A5")))
 
         def _load_settings(self):
             try:
@@ -829,7 +1028,8 @@ def run_gui(selftest_page=None):
                               "2. 回「签到」页 → 立即签到\n"
                               "3. 想每天自动签到？Windows 任务计划程序里新建任务：\n"
                               "     程序填本 exe 完整路径，参数填 auto，每天定时运行\n"
-                              "4. token 全部存在本机 data\\ 目录，换电脑整个文件夹拷走即可\n"
+                              "4. 数据默认存在 exe 旁 data\\ 目录；想放别的盘（如 D:\\WorkBuddyData），\n"
+                              "     到「设置」页顶部更改即可，旧数据可自动迁移\n"
                               "5. 杀软报警是未签名程序的常见误报，加白名单即可").pack(
                 padx=20, pady=16, anchor="w")
             row = ctk.CTkFrame(page, fg_color="transparent")
