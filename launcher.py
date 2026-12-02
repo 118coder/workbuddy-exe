@@ -172,6 +172,46 @@ UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 EXPORT_FORMAT = "workbuddy-data"
 EXPORT_VERSION = 1
 
+
+# ══════════════════════════ 登录诊断日志 ══════════════════════════
+# 界面登录失败时过去不留任何痕迹，无法定位。这里把每次登录的完整过程
+# （含服务端原文错误）追加写入 data\logs\login.log，出问题直接看这个文件。
+LOGIN_LOG = os.path.join(LOG_DIR, "login.log")
+
+
+def log_login_event(tag, extra_lines=None, masked_phone=""):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(LOGIN_LOG, "a", encoding="utf-8") as f:
+            f.write("\n===== %s | %s | build %s | %s =====\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), tag, APP_BUILD or "src", masked_phone))
+            for line in (extra_lines or []):
+                f.write(line.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+def mask_phone(phone):
+    p = str(phone or "")
+    return p[:3] + "****" + p[-2:] if len(p) >= 8 else "****"
+
+
+def startup_diagnostic():
+    """启动自检：把运行环境、模块可用性写进 login.log，避免再出现「静默失败查不到」"""
+    lines = [
+        "build=%s" % (APP_BUILD or "src"),
+        "exe=%s" % sys.executable,
+        "data_dir=%s" % DATA_DIR,
+        "stdout=%s" % type(sys.stdout).__name__,
+        "frozen=%s" % bool(getattr(sys, "frozen", False)),
+    ]
+    try:
+        import workbuddy_login as L
+        lines.append("login_module=OK login_url=%s" % getattr(L, "LOGIN_URL", "?"))
+    except Exception as e:
+        lines.append("login_module=FAIL %r" % (e,))
+    log_login_event("程序启动", lines)
+
 USAGE_TEXT = """WorkBuddy 签到工具（国内版）· 使用说明
 ============================================================
 【第一次使用】
@@ -848,15 +888,18 @@ def run_gui(selftest_page=None):
             self.btn_send.configure(state="disabled", text="发送中…")
 
             def work():
+                _ensure_std_streams()   # 双保险：线程内再确认一次，避免任何情况下 print 崩溃
                 ok, err = False, ""
                 clear_output_tail()
                 try:
                     import workbuddy_login as L
                     ok, err = L.send_sms(phone)
                 except Exception as e:
-                    ok, err = False, "程序内部异常：%s" % str(e)[:120]
+                    ok, err = False, "程序内部异常：%s" % repr(e)[:160]
                 if not ok:
                     err = err or last_output_error() or "未知错误（接口无返回）"
+                log_login_event("发送验证码: %s" % ("成功" if ok else "失败"),
+                                list(OUTPUT_TAIL) + ["结果: %s" % (err or "OK")], mask_phone(phone))
                 self.after(0, lambda: self._sms_sent(ok, err))
 
             threading.Thread(target=work, daemon=True).start()
@@ -869,7 +912,13 @@ def run_gui(selftest_page=None):
                 self.btn_send.configure(text="60s 后可重发")
                 self.after(1000, self._tick)
             else:
-                self.set_msg("❌ 发送失败: %s" % (err or "未知错误"), ok=False)
+                text = "❌ 发送失败: %s" % (err or "未知错误")
+                low = str(err).lower()
+                if "频繁" in str(err) or "frequent" in low or "too many" in low or "limit" in low:
+                    text += "\n💡 请求太频繁，等 5~10 分钟再试；不要连续点发送"
+                elif "captcha" in low or "验证码" in str(err) and "发送" in str(err):
+                    text += "\n💡 触发了风控校验，稍后再试或换网络（关闭代理/VPN）"
+                self.set_msg(text, ok=False)
                 self.btn_send.configure(state="normal", text="发送验证码")
 
         def _tick(self):
@@ -894,20 +943,26 @@ def run_gui(selftest_page=None):
             self.set_msg("正在登录…")
 
             def work():
+                _ensure_std_streams()   # 双保险
                 clear_output_tail()
+                err_text = ""
+                res = None
                 try:
                     import workbuddy_login as L
                     res = L.login(phone, code)
                 except Exception as e:
-                    self.after(0, lambda: self._login_done(False, "程序内部异常：%s" % str(e)[:120]))
-                    return
+                    err_text = "程序内部异常：%s" % repr(e)[:160]
                 if not res:
-                    reason = last_output_error() or "验证码可能已过期或有误，请重新发送后尽快输入"
-                    self.after(0, lambda: self._login_done(False, "登录失败：%s" % reason))
+                    if not err_text:
+                        err_text = last_output_error() or "验证码可能已过期或有误，请重新发送后尽快输入"
+                    log_login_event("登录失败", list(OUTPUT_TAIL) + ["原因: %s" % err_text],
+                                    mask_phone(phone))
+                    self.after(0, lambda t=err_text: self._login_done(False, "登录失败：%s" % t))
                     return
                 at = res.get("accessToken", "")
                 rt = res.get("refreshToken", "")
                 if not at or not rt:
+                    log_login_event("登录字段缺失", list(OUTPUT_TAIL), mask_phone(phone))
                     self.after(0, lambda: self._login_done(False, "接口没有返回完整凭据，请重试"))
                     return
                 # 刷新验证只作参考：网络抖动不该让已经拿到手的凭据白白丢掉
@@ -918,8 +973,12 @@ def run_gui(selftest_page=None):
                     verified = vr[0] if isinstance(vr, tuple) else bool(vr)
                     if verified and isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
                         at, rt = vr[1], vr[2]
-                except Exception:
+                except Exception as e:
+                    OUTPUT_TAIL.append("刷新校验异常: %s" % repr(e)[:140])
                     verified = False
+                log_login_event("登录成功" if verified else "登录成功但刷新校验未通过",
+                                list(OUTPUT_TAIL) + ["AT长度: %d | RT长度: %d" % (len(at), len(rt))],
+                                mask_phone(phone))
                 env_line = "%s:%s:%s" % (phone, at, rt)
                 self.after(0, lambda: self._login_done(True, env_line, verified))
 
@@ -943,7 +1002,8 @@ def run_gui(selftest_page=None):
     class App(ctk.CTk):
         def __init__(self):
             super().__init__()
-            self.title("%s %s" % (APP_NAME, APP_VER))
+            self.title("%s %s%s" % (APP_NAME, APP_VER,
+                                    (" · build %s" % APP_BUILD) if APP_BUILD else ""))
             self.geometry("960x640")
             self.minsize(860, 560)
             self.configure(fg_color=C_BG)
@@ -1685,6 +1745,7 @@ def main():
         alias = {"signin": "签到", "accounts": "账号", "settings": "设置", "help": "帮助"}
         run_gui(alias.get(arg, arg))
     elif mode in ("", "--gui"):
+        startup_diagnostic()
         run_gui()
     else:
         run_gui()
