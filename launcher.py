@@ -15,6 +15,8 @@ WorkBuddy 签到工具（国内版）· 图形界面版
     (无参数)                      打开图形界面
     auto                          无界面直接签到（任务计划用），日志写数据目录 logs\\
     worker --task daily|refresh   内部：由 GUI 调起，输出走 stdout
+    sendcode <手机号>              命令行发短信验证码（结果写数据目录 logs 下的 cli-*.log）
+    login <手机号> <验证码>        命令行登录并写入 tokens.txt（结果同上看日志）
     selftest [签到|账号|设置|帮助] 开发：预填演示数据，用于界面检查
 """
 import os
@@ -29,6 +31,83 @@ import subprocess
 import hashlib
 import zipfile
 import urllib.request
+from collections import deque
+
+
+# ══════════════════════════ 标准输出兜底（必须最早执行）══════════════════════════
+# --noconsole 打包后 sys.stdout / sys.stderr 是 None，任何 print() 都会抛
+# AttributeError。上游 workbuddy_login.py / workbuddy_daily.py 全程用 print 报进度，
+# 因此不兜住就会出现「点发送验证码没反应」「登录失败但没有原因」。
+OUTPUT_TAIL = deque(maxlen=60)
+
+
+class _TailWriter:
+    """吞掉输出但保留最近若干行，便于把真实错误显示到界面上"""
+
+    def __init__(self, echo=None):
+        self._buf = ""
+        self._echo = echo
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
+        if self._echo is not None:
+            try:
+                self._echo.write(s)
+            except Exception:
+                pass
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                OUTPUT_TAIL.append(line.strip())
+        return len(s)
+
+    def flush(self):
+        if self._buf.strip():
+            OUTPUT_TAIL.append(self._buf.strip())
+        self._buf = ""
+        if self._echo is not None:
+            try:
+                self._echo.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        raise OSError("no fileno")
+
+    def reconfigure(self, **kwargs):
+        pass
+
+
+def _ensure_std_streams():
+    """窗口模式下把 stdout/stderr 换成安全写入器；控制台模式保留原样"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            setattr(sys, name, _TailWriter())
+        elif not hasattr(stream, "write"):
+            setattr(sys, name, _TailWriter())
+
+
+_ensure_std_streams()
+
+
+def last_output_error():
+    """从输出尾巴里挑出最近一条错误/警告，用于界面提示"""
+    for line in reversed(list(OUTPUT_TAIL)):
+        text = line.strip()
+        if "❌" in text or "⛔" in text or "⚠️" in text or "⚠" in text:
+            return re.sub(r"^[^\w\u4e00-\u9fff（(]+", "", text).strip()[:160]
+    return ""
+
+
+def clear_output_tail():
+    OUTPUT_TAIL.clear()
+
 
 # ── 基准目录：打包后取 exe 所在目录；源码运行取本文件所在目录 ──
 if getattr(sys, "frozen", False):
@@ -769,8 +848,15 @@ def run_gui(selftest_page=None):
             self.btn_send.configure(state="disabled", text="发送中…")
 
             def work():
-                import workbuddy_login as L
-                ok, err = L.send_sms(phone)
+                ok, err = False, ""
+                clear_output_tail()
+                try:
+                    import workbuddy_login as L
+                    ok, err = L.send_sms(phone)
+                except Exception as e:
+                    ok, err = False, "程序内部异常：%s" % str(e)[:120]
+                if not ok:
+                    err = err or last_output_error() or "未知错误（接口无返回）"
                 self.after(0, lambda: self._sms_sent(ok, err))
 
             threading.Thread(target=work, daemon=True).start()
@@ -808,35 +894,50 @@ def run_gui(selftest_page=None):
             self.set_msg("正在登录…")
 
             def work():
-                import workbuddy_login as L
-                res = L.login(phone, code)
+                clear_output_tail()
+                try:
+                    import workbuddy_login as L
+                    res = L.login(phone, code)
+                except Exception as e:
+                    self.after(0, lambda: self._login_done(False, "程序内部异常：%s" % str(e)[:120]))
+                    return
                 if not res:
-                    self.after(0, lambda: self._login_done(False, "登录失败：验证码可能过期或有误"))
+                    reason = last_output_error() or "验证码可能已过期或有误，请重新发送后尽快输入"
+                    self.after(0, lambda: self._login_done(False, "登录失败：%s" % reason))
                     return
                 at = res.get("accessToken", "")
                 rt = res.get("refreshToken", "")
-                vr = L.verify_rt(rt, at)
-                # 上游 v59 起 verify_rt 返回 (成功, 新AT, 新RT)；旧版返回 bool，两种都兼容
-                verified = vr[0] if isinstance(vr, tuple) else bool(vr)
-                if not verified:
-                    self.after(0, lambda: self._login_done(False, "刷新令牌验证未通过，登录结果不可靠"))
+                if not at or not rt:
+                    self.after(0, lambda: self._login_done(False, "接口没有返回完整凭据，请重试"))
                     return
-                if isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
-                    at, rt = vr[1], vr[2]
+                # 刷新验证只作参考：网络抖动不该让已经拿到手的凭据白白丢掉
+                verified = False
+                try:
+                    vr = L.verify_rt(rt, at)
+                    # 上游 v59 起返回 (成功, 新AT, 新RT)；旧版返回 bool
+                    verified = vr[0] if isinstance(vr, tuple) else bool(vr)
+                    if verified and isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
+                        at, rt = vr[1], vr[2]
+                except Exception:
+                    verified = False
                 env_line = "%s:%s:%s" % (phone, at, rt)
-                self.after(0, lambda: self._login_done(True, env_line))
+                self.after(0, lambda: self._login_done(True, env_line, verified))
 
             threading.Thread(target=work, daemon=True).start()
 
-        def _login_done(self, ok, result):
+        def _login_done(self, ok, result, verified=True):
             self.btn_login.configure(state="normal", text="登录并保存")
             if not ok:
                 self.set_msg("❌ " + result, ok=False)
                 return
             replaced = upsert_token_line(self.e_phone.get().strip(), result)
-            self.set_msg("✅ 登录成功，凭据已%s到 tokens.txt，可以开始签到了"
-                         % ("更新" if replaced else "保存"), ok=True)
-            self.after(1200, self.destroy)
+            step = "更新" if replaced else "保存"
+            if verified:
+                self.set_msg("✅ 登录成功，凭据已%s到 tokens.txt，可以开始签到了" % step, ok=True)
+            else:
+                self.set_msg("⚠ 凭据已%s到 tokens.txt，但刷新校验没通过（网络或服务端波动）；"
+                             "先直接签到，失败再点一次登录即可" % step, ok=False)
+            self.after(1600 if not verified else 1200, self.destroy)
             self.on_saved()
 
     class App(ctk.CTk):
@@ -1519,6 +1620,54 @@ def _selftest_inject(app, page):
     app.show_page(page)
 
 
+def cli_sms(kind, phone, code=""):
+    """命令行短信登录：sendcode <手机号> / login <手机号> <验证码>
+    无控制台打包也能排查——过程与结果写数据目录 logs\\cli-*.log
+    """
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, time.strftime("cli-%Y%m%d-%H%M%S.log"))
+    with open(log_path, "w", encoding="utf-8") as logf:
+        sys.stdout = sys.stderr = logf
+        try:
+            print("模式: %s | 手机号: %s" % (kind, phone))
+            if not re.fullmatch(r"1\d{10}", phone or ""):
+                print("RESULT: FAIL 手机号格式不对（需 11 位数字）")
+                sys.exit(2)
+            if kind == "login" and not code:
+                print("RESULT: FAIL 缺少验证码")
+                sys.exit(2)
+            import workbuddy_login as L
+            if kind == "sendcode":
+                ok, err = L.send_sms(phone)
+                print("RESULT: %s %s" % ("OK 验证码已发送" if ok else "FAIL", err))
+                sys.exit(0 if ok else 1)
+            res = L.login(phone, code)
+            if not res:
+                print("RESULT: FAIL 登录接口没有返回凭据")
+                sys.exit(1)
+            at, rt = res.get("accessToken", ""), res.get("refreshToken", "")
+            if not at or not rt:
+                print("RESULT: FAIL 凭据字段缺失")
+                sys.exit(1)
+            ok_v = False
+            try:
+                vr = L.verify_rt(rt, at)
+                ok_v = vr[0] if isinstance(vr, tuple) else bool(vr)
+                if ok_v and isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
+                    at, rt = vr[1], vr[2]
+            except Exception as e:
+                print("刷新校验异常: %s" % str(e)[:120])
+            upsert_token_line(phone, "%s:%s:%s" % (phone, at, rt))
+            print("RESULT: OK 凭据已写入 %s（刷新校验=%s）"
+                  % (TOKENS_FILE, "通过" if ok_v else "未通过"))
+            sys.exit(0)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print("RESULT: FAIL 异常 %s" % str(e)[:200])
+            sys.exit(1)
+
+
 # ══════════════════════════ 入口 ══════════════════════════
 
 def main():
@@ -1529,6 +1678,8 @@ def main():
         cli_worker(task)
     elif mode == "auto":
         cli_auto()
+    elif mode in ("sendcode", "login"):
+        cli_sms(mode, argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "")
     elif mode == "selftest":
         arg = argv[1] if len(argv) > 1 else None
         alias = {"signin": "签到", "accounts": "账号", "settings": "设置", "help": "帮助"}
