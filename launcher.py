@@ -374,11 +374,16 @@ def check_update():
                 # 优先用 API 资产地址：本机网络可能连不上 github.com/releases/download，
                 # 但 api.github.com 可用；API 地址会自动 302 到实际文件。
                 assets[a["name"]] = a.get("url") or a.get("browser_download_url")
-        # 优先读 raw 加速分支；读不到再退回 Release 资产接口
-        raw_base = "https://raw.githubusercontent.com/%s/dist/" % UPDATE_REPO
-        manifest_urls = [raw_base + "version.json?t=%d" % int(time.time())]
+        # 清单必须取最新的：raw.githubusercontent 对同名文件有缓存，会读到旧版本，
+        # 所以先走 Release API 资产接口，再退回两个 raw 变体。
+        raw_base = "https://github.com/%s/raw/refs/heads/dist/" % UPDATE_REPO
+        cdn_base = "https://raw.githubusercontent.com/%s/dist/" % UPDATE_REPO
+        stamp = int(time.time())
+        manifest_urls = []
         if assets.get("version.json"):
             manifest_urls.append(assets["version.json"])
+        manifest_urls += [raw_base + "version.json?t=%d" % stamp,
+                          cdn_base + "version.json?t=%d" % stamp]
         meta = None
         for u in manifest_urls:
             try:
@@ -391,7 +396,7 @@ def check_update():
         build = int(meta.get("build") or 0)
         if build <= APP_BUILD:
             return False, None, None
-        urls = [raw_base + "WorkBuddyDaily.exe"]
+        urls = [raw_base + "WorkBuddyDaily.exe", cdn_base + "WorkBuddyDaily.exe"]
         for u in (meta.get("exe_url"), assets.get("WorkBuddyDaily.exe")):
             if u and u not in urls:
                 urls.append(u)
