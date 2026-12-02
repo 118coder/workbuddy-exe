@@ -419,8 +419,8 @@ def _sha256_of(path):
     return h.hexdigest()
 
 
-def download_update(info):
-    """下载到数据目录 updates\\ 并校验 SHA256；raw 加速地址失败就退回 API 资产接口"""
+def download_update(info, progress=None):
+    """下载到数据目录 updates\\ 并校验 SHA256；raw 地址失败就退回 API 资产接口"""
     dest_dir = os.path.join(DATA_DIR, "updates")
     os.makedirs(dest_dir, exist_ok=True)
     path = os.path.join(dest_dir, "WorkBuddyDaily-%s.exe" % info["build"])
@@ -432,11 +432,17 @@ def download_update(info):
                 "Accept": "application/octet-stream",
             })
             with urllib.request.urlopen(req, timeout=120) as resp, open(path, "wb") as f:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done, last = 0, 0.0
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
                     f.write(chunk)
+                    done += len(chunk)
+                    if progress and time.time() - last >= 0.8:
+                        progress(done, total)
+                        last = time.time()
             if info.get("sha256") and _sha256_of(path) != info["sha256"]:
                 raise RuntimeError("SHA256 不一致")
             if info.get("size") and os.path.getsize(path) != info["size"]:
@@ -1416,7 +1422,14 @@ def run_gui(selftest_page=None):
 
             def work():
                 try:
-                    new_exe = download_update(info)
+                    def report(done, total):
+                        size = total or info["size"] or 1
+                        txt = "⬇ 已下载 %.1f / %.1f MB（国内网络到 GitHub 可能较慢，请耐心等）" % (
+                            done / 1048576.0, size / 1048576.0)
+                        self.after(0, lambda t=txt: self._update_msg.configure(
+                            text=t, text_color=C_FG_DIM))
+
+                    new_exe = download_update(info, progress=report)
                     updater = make_update_script(new_exe, os.getpid())
                     launch_update_script(updater)
                     self.after(0, lambda: self._update_msg.configure(
