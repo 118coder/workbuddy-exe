@@ -26,6 +26,9 @@ import queue
 import shutil
 import threading
 import subprocess
+import hashlib
+import zipfile
+import urllib.request
 
 # ── 基准目录：打包后取 exe 所在目录；源码运行取本文件所在目录 ──
 if getattr(sys, "frozen", False):
@@ -83,7 +86,54 @@ def resolve_data_dir():
 resolve_data_dir()
 
 APP_NAME = "WorkBuddy 签到工具"
-APP_VER = "v2.1"
+APP_VER = "v2.2"
+APP_BUILD = 0          # 云端编译时由 CI 替换成 github.run_number；本机源码恒为 0
+UPDATE_REPO = "118coder/workbuddy-exe"
+UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+EXPORT_FORMAT = "workbuddy-data"
+EXPORT_VERSION = 1
+
+USAGE_TEXT = """WorkBuddy 签到工具（国内版）· 使用说明
+============================================================
+【第一次使用】
+1. 点左侧「账号」→ 右上角「＋ 添加账号（短信登录）」→ 输手机号 →
+   发送验证码 → 输入验证码 → 登录并保存。
+2. 回「签到」页 → 点「立即签到」。之后 RT 令牌会自动续期，
+   理论上登录一次就够。
+
+【每天自动签到】
+Windows 任务计划程序 → 创建基本任务 → 每天定时 →
+程序填本 exe 完整路径，参数填 auto。跑完自动退出，
+日志写在数据目录的 logs\\ 文件夹里。
+
+【界面四个页面】
+· 签到：状态卡 + 实时日志（绿=成功 / 黄=警告 / 红=失败）
+· 账号：打码显示手机号，可添加账号、编辑凭据文件
+· 设置：数据目录、推送通知、备份迁移、检查更新
+· 帮助：本说明 + 打开数据目录
+
+【数据在哪里】
+默认在 exe 同级的 data\\ 文件夹，可以点「设置 → 数据目录 → 更改…」
+放到任意盘符（比如 D:\\WorkBuddyData），切换时可一键迁移旧数据。
+exe 旁边的 data.ini 只是记录当前数据目录的指针，删掉不丢数据。
+
+【换设备 / 备份】
+设置页 →「数据备份与换设备迁移」→ 导出备份，得到一个 zip；
+到新设备导入备份 → 选一个空文件夹 → 程序会自动切换过去。
+注意：zip 里是明文令牌，只放自己的设备，传输走安全渠道，用完删掉。
+
+【程序更新】
+设置页 →「程序更新」→ 检查更新。发现新版后点「下载并重启更新」，
+程序会从公开仓库 118coder/workbuddy-exe 下载 exe、校验 SHA256，
+然后自动替换并重启。全程只下载 exe，不上传任何本机数据。
+启动后也会自动检查一次，但不会未经同意自动下载。
+
+【常见问题】
+· 双击没窗口：首次启动要解压+过杀软扫描，等几秒。
+· 杀软报毒：未签名 exe 的常见误报，加白名单即可。
+· 任务跑一半关窗口：会自动终止，下次重跑即可。
+· 想看历史日志：数据目录 logs\\ 按日期存放。
+"""
 
 # ── 设计令牌（ui-ux-pro-max 设计系统：Flat / 深色 / 青色主色）──
 C_BG = "#0F172A"          # 窗口底色
@@ -303,6 +353,199 @@ def open_text_file(path):
         pass
 
 
+# ══════════════════════════ 检查更新 / 自替换 ══════════════════════════
+
+def _http_get(url, timeout=15):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "WorkBuddyDaily/%s" % APP_VER,
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def check_update():
+    """读公开仓库最新 Release → 返回 (是否有新版, 信息字典, 错误文本)"""
+    try:
+        release = json.loads(_http_get(UPDATE_API).decode("utf-8"))
+        assets = {}
+        for a in release.get("assets") or []:
+            if a.get("state") == "uploaded" and a.get("name"):
+                assets[a["name"]] = a.get("browser_download_url")
+        manifest_url = assets.get("version.json")
+        if not manifest_url:
+            return False, None, "最新发布里没有版本清单"
+        meta = json.loads(_http_get(manifest_url).decode("utf-8"))
+        build = int(meta.get("build") or 0)
+        if build <= APP_BUILD:
+            return False, None, None
+        url = assets.get("WorkBuddyDaily.exe") or meta.get("exe_url") or ""
+        if not url:
+            return False, None, "发布包里找不到 exe 下载地址"
+        return True, {
+            "build": build,
+            "version": meta.get("version") or release.get("tag_name") or "新版本",
+            "tag": release.get("tag_name") or "",
+            "sha256": (meta.get("sha256") or "").lower(),
+            "size": int(meta.get("size") or 0),
+            "notes": (meta.get("notes") or "").strip(),
+            "url": url,
+        }, None
+    except Exception as e:
+        return False, None, "检查更新失败：%s" % str(e)[:100]
+
+
+def _sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_update(info):
+    """下载到数据目录 updates\\ 并校验 SHA256，返回新 exe 的完整路径"""
+    dest_dir = os.path.join(DATA_DIR, "updates")
+    os.makedirs(dest_dir, exist_ok=True)
+    path = os.path.join(dest_dir, "WorkBuddyDaily-%s.exe" % info["build"])
+    req = urllib.request.Request(info["url"], headers={"User-Agent": "WorkBuddyDaily/%s" % APP_VER})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, open(path, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if info.get("sha256") and _sha256_of(path) != info["sha256"]:
+            os.remove(path)
+            raise RuntimeError("下载文件校验失败（SHA256 不一致，已丢弃）")
+        if info.get("size") and os.path.getsize(path) != info["size"]:
+            os.remove(path)
+            raise RuntimeError("下载文件大小不对，已丢弃")
+    except Exception:
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
+    return path
+
+
+def make_update_script(new_exe, pid):
+    """生成 cmd：等旧进程退出 → 替换 exe → 重启（含 PyInstaller 6.x 环境变量）"""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("源码模式不支持自动替换，请用 exe 运行更新")
+    old = os.path.abspath(sys.executable)
+    updater = os.path.join(os.path.dirname(new_exe), "apply-update.cmd")
+    errlog = os.path.join(os.path.dirname(new_exe), "update-error.log")
+    bat = """@echo off
+setlocal
+set PYINSTALLER_RESET_ENVIRONMENT=1
+set "NEW=%s"
+set "OLD=%s"
+set /a N=0
+:wait
+tasklist /FI "PID eq %d" 2>NUL | find /I "%d" >NUL
+if errorlevel 1 goto replace
+set /a N+=1
+if %%N%% GEQ 40 goto replace
+ping -n 2 127.0.0.1 >NUL
+goto wait
+:replace
+ping -n 2 127.0.0.1 >NUL
+del "%%OLD%%.old" >NUL 2>&1
+ren "%%OLD%%" "%%OLD%%.old" >NUL 2>&1
+if errorlevel 1 goto direct
+move /Y "%%NEW%%" "%%OLD%%" >NUL
+if errorlevel 1 goto fail
+start "" "%%OLD%%"
+timeout /t 2 >NUL
+del "%%OLD%%.old" >NUL 2>&1
+del "%%~f0" >NUL 2>&1
+exit /b 0
+:direct
+move /Y "%%NEW%%" "%%OLD%%" >NUL
+if errorlevel 1 goto fail
+start "" "%%OLD%%"
+del "%%~f0" >NUL 2>&1
+exit /b 0
+:fail
+echo 自动替换失败，请手工把 %%NEW%% 覆盖 %%OLD%% > "%s"
+exit /b 1
+""" % (new_exe, old, pid, pid, errlog)
+    with open(updater, "w", encoding="mbcs") as f:
+        f.write(bat)
+    return updater
+
+
+def launch_update_script(updater):
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["cmd", "/c", updater], creationflags=flags, close_fds=True)
+
+
+# ══════════════════════════ 数据导出 / 导入 ══════════════════════════
+
+def export_data_bundle(dest_zip):
+    """把数据目录里的凭据/配置/日志打包成 zip（明文，提醒用户自行保管）"""
+    entries = []
+    for name in ("tokens.txt", "settings.txt", "wb_refresh_tokens.json", "last_run.json"):
+        p = os.path.join(DATA_DIR, name)
+        if os.path.isfile(p):
+            entries.append((p, name))
+    logs = os.path.join(DATA_DIR, "logs")
+    if os.path.isdir(logs):
+        for root, _, names in os.walk(logs):
+            for n in names:
+                p = os.path.join(root, n)
+                entries.append((p, os.path.join("logs", os.path.relpath(p, logs))))
+    manifest = {
+        "format": EXPORT_FORMAT,
+        "version": EXPORT_VERSION,
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "files": [n for _, n in entries],
+    }
+    with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        for p, n in entries:
+            z.write(p, n)
+    return len(entries)
+
+
+def import_data_bundle(zip_path, target_dir):
+    """把备份包解压到一个空目录，并把 data.ini 指向它（旧目录保留）"""
+    target_dir = os.path.abspath(os.path.expandvars(target_dir.strip().strip('"')))
+    if not os.path.isabs(target_dir):
+        return False, "请选择绝对路径"
+    if target_dir.lower() == DATA_DIR.lower():
+        return False, "不能导入到当前数据目录，请另选一个空文件夹"
+    if not os.path.isdir(target_dir):
+        return False, "目标目录不存在"
+    if os.listdir(target_dir):
+        return False, "目标目录不是空的，请换一个空文件夹（避免覆盖现有数据）"
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = z.namelist()
+            if "manifest.json" not in names:
+                return False, "不是有效的备份包（缺少 manifest.json）"
+            meta = json.loads(z.read("manifest.json").decode("utf-8"))
+            if meta.get("format") != EXPORT_FORMAT:
+                return False, "备份包格式不对"
+            if int(meta.get("version") or 0) > EXPORT_VERSION:
+                return False, "备份包版本太新，请先把程序升级到最新版"
+            for n in names:
+                p = os.path.normpath(os.path.join(target_dir, n))
+                if p != target_dir and not p.startswith(target_dir + os.sep):
+                    return False, "备份包里有非法路径，已拒绝导入"
+            z.extractall(target_dir)
+    except Exception as e:
+        return False, "读取备份包失败：%s" % str(e)[:80]
+    ok, msg = change_data_dir(target_dir, False)
+    if not ok:
+        return False, "解压成功，但切换数据目录失败：%s" % msg
+    return True, "已导入 %d 个文件，数据目录已切换到 %s" % (len(names) - 1, DATA_DIR)
+
+
 # ══════════════════════════ CLI：worker / auto 模式 ══════════════════════════
 
 def cli_worker(kind):
@@ -507,7 +750,7 @@ def run_gui(selftest_page=None):
                 self.e_code.focus_set()
                 self._count_left = 60
                 self.btn_send.configure(text="60s 后可重发")
-                self._tick()
+                self.after(1000, self._tick)
             else:
                 self.set_msg("❌ 发送失败: %s" % (err or "未知错误"), ok=False)
                 self.btn_send.configure(state="normal", text="发送验证码")
@@ -539,11 +782,17 @@ def run_gui(selftest_page=None):
                 if not res:
                     self.after(0, lambda: self._login_done(False, "登录失败：验证码可能过期或有误"))
                     return
-                rt = res["refreshToken"]
-                if not L.verify_rt(rt):
+                at = res.get("accessToken", "")
+                rt = res.get("refreshToken", "")
+                vr = L.verify_rt(rt, at)
+                # 上游 v59 起 verify_rt 返回 (成功, 新AT, 新RT)；旧版返回 bool，两种都兼容
+                verified = vr[0] if isinstance(vr, tuple) else bool(vr)
+                if not verified:
                     self.after(0, lambda: self._login_done(False, "刷新令牌验证未通过，登录结果不可靠"))
                     return
-                env_line = "%s:%s:%s" % (phone, res["accessToken"], rt)
+                if isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
+                    at, rt = vr[1], vr[2]
+                env_line = "%s:%s:%s" % (phone, at, rt)
                 self.after(0, lambda: self._login_done(True, env_line))
 
             threading.Thread(target=work, daemon=True).start()
@@ -590,6 +839,8 @@ def run_gui(selftest_page=None):
             self._last = load_last_run()
             self._refresh_status()
             self.protocol("WM_DELETE_WINDOW", self._on_close)
+            if not selftest_page:
+                self.after(1800, self._check_update_ui)   # 启动后静默检查一次，有新版本只在设置页提示，不自动下载
 
         def _on_close(self):
             if self._running and getattr(self, "_proc", None) and self._proc.poll() is None:
@@ -791,8 +1042,8 @@ def run_gui(selftest_page=None):
             self._btn_refresh.configure(state="normal")
             self._status_main.configure(text=("✅ 上次任务成功" if ok else "⚠ 上次任务未完成"),
                                         text_color=(C_OK_FG if ok else "#FCA5A5"))
+            # 不要在这里再写一次 last_run：_pump_proc 已按任务类型记过，覆盖会把"签到"变成"任务"
             self._status_sub.configure(text="完成时间 %s（详情见上方日志）" % time.strftime("%H:%M:%S"))
-            save_last_run(ok, "任务")
             self._refresh_status_lastnote(ok)
 
         def _refresh_status_lastnote(self, ok):
@@ -857,16 +1108,20 @@ def run_gui(selftest_page=None):
                 for i, line in enumerate(lines, 1):
                     parts = line.split(":", 2)
                     phone = parts[0] if parts else ""
-                    has_rt = "RT ✓" if len(parts) >= 3 and parts[2] else ("RT ✓" if len(parts) == 2 else "仅 AT")
+                    has_rt = "RT ✓" if len(parts) >= 3 and parts[2] else "仅 AT（需重新登录）"
                     self._acc_list.insert("end", "  %d.  %s   （%s）\n" % (i, mask_phone(phone), has_rt))
             self._acc_list.configure(state="disabled")
 
         def open_sms_dialog(self):
-            SmsDialog(self, on_saved=self._refresh_status)
+            def saved():
+                self._refresh_status()
+                self._render_accounts()   # 停留在账号页时立刻看到新账号，不用切页
+            SmsDialog(self, on_saved=saved)
 
         # ── 页面3：设置 ──
         def _page_settings(self):
-            page = ctk.CTkFrame(self.container, fg_color="transparent", corner_radius=0)
+            # 用小窗口时内容较多，改成可滚动，避免底部按钮被裁掉
+            page = ctk.CTkScrollableFrame(self.container, fg_color="transparent", corner_radius=0)
             page.grid(row=0, column=0, sticky="nsew")
             page.grid_columnconfigure(0, weight=1)
 
@@ -946,6 +1201,62 @@ def run_gui(selftest_page=None):
             self._settings_msg = ctk.CTkLabel(page, text="", text_color=C_OK_FG, justify="left",
                                               wraplength=620, font=ctk.CTkFont(family=FONT, size=12))
             self._settings_msg.grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+            # ── 备份 / 迁移卡 ──
+            bcard = ctk.CTkFrame(page, fg_color=C_CARD, corner_radius=10)
+            bcard.grid(row=5, column=0, sticky="ew", pady=(20, 0))
+            bcard.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(bcard, text="数据备份与换设备迁移",
+                         font=ctk.CTkFont(family=FONT, size=15, weight="bold"),
+                         text_color=C_FG).grid(row=0, column=0, sticky="w", padx=18, pady=(14, 0))
+            ctk.CTkLabel(bcard, text="导出会把凭据/配置/日志打成一个 zip；里面是明文令牌，"
+                                     "请只放你自己的设备，传输用安全渠道，用完及时删除。",
+                         justify="left", anchor="w", wraplength=620,
+                         font=ctk.CTkFont(family=FONT, size=11), text_color=C_FG_DIM).grid(
+                row=1, column=0, sticky="w", padx=18, pady=(4, 8))
+            brow = ctk.CTkFrame(bcard, fg_color="transparent")
+            brow.grid(row=2, column=0, sticky="w", padx=18, pady=(0, 12))
+            ctk.CTkButton(brow, text="导出备份…", height=38, width=130, corner_radius=8,
+                          font=ctk.CTkFont(family=FONT, size=12, weight="bold"),
+                          fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, text_color=C_ON_PRIMARY,
+                          command=self._export_backup).pack(side="left")
+            ctk.CTkButton(brow, text="导入备份…", height=38, width=130, corner_radius=8,
+                          font=ctk.CTkFont(family=FONT, size=12),
+                          fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
+                          command=self._import_backup).pack(side="left", padx=(10, 0))
+            self._backup_msg = ctk.CTkLabel(bcard, text="", justify="left", wraplength=620,
+                                            font=ctk.CTkFont(family=FONT, size=11), text_color=C_FG_DIM)
+            self._backup_msg.grid(row=3, column=0, sticky="w", padx=18, pady=(0, 12))
+
+            # ── 程序更新卡 ──
+            ucard = ctk.CTkFrame(page, fg_color=C_CARD, corner_radius=10)
+            ucard.grid(row=6, column=0, sticky="ew", pady=(12, 18))
+            ucard.grid_columnconfigure(0, weight=1)
+            uhead = ctk.CTkFrame(ucard, fg_color="transparent")
+            uhead.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 0))
+            ctk.CTkLabel(uhead, text="程序更新",
+                         font=ctk.CTkFont(family=FONT, size=15, weight="bold"),
+                         text_color=C_FG).pack(side="left")
+            self._btn_check = ctk.CTkButton(uhead, text="检查更新", width=110, height=34,
+                                            corner_radius=8, font=ctk.CTkFont(family=FONT, size=12),
+                                            fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
+                                            command=self._check_update_ui)
+            self._btn_check.pack(side="right")
+            ctk.CTkLabel(ucard, text="当前版本：%s（build %d） · 只从公开仓库 118coder/workbuddy-exe 下载 exe，"
+                                     "不上传任何本机数据。" % (APP_VER, APP_BUILD),
+                         justify="left", anchor="w", wraplength=620,
+                         font=ctk.CTkFont(family=FONT, size=11), text_color=C_FG_DIM).grid(
+                row=1, column=0, sticky="w", padx=18, pady=(4, 8))
+            self._btn_update = ctk.CTkButton(ucard, text="下载并重启更新", height=38, corner_radius=8,
+                                             font=ctk.CTkFont(family=FONT, size=12, weight="bold"),
+                                             fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
+                                             text_color=C_ON_PRIMARY, command=self._do_update)
+            self._btn_update.grid(row=2, column=0, sticky="w", padx=18)
+            self._btn_update.configure(state="disabled")
+            self._update_msg = ctk.CTkLabel(ucard, text="", justify="left", wraplength=620,
+                                           font=ctk.CTkFont(family=FONT, size=11), text_color=C_FG_DIM)
+            self._update_msg.grid(row=3, column=0, sticky="w", padx=18, pady=(8, 14))
+
             self._load_settings()
             self._refresh_data_dir_ui()
             return page
@@ -1012,6 +1323,107 @@ def run_gui(selftest_page=None):
                 f.writelines(out)
             self._settings_msg.configure(text="✅ 已保存到 settings.txt，下次运行生效", text_color=C_OK_FG)
 
+        # ── 备份 / 导入 / 更新 ──
+        def _export_backup(self):
+            from tkinter import filedialog
+            dest = filedialog.asksaveasfilename(
+                parent=self, title="导出数据备份", defaultextension=".zip",
+                filetypes=[("ZIP 备份包", "*.zip")],
+                initialfile="WorkBuddyData-%s.zip" % time.strftime("%Y%m%d"))
+            if not dest:
+                return
+            try:
+                n = export_data_bundle(dest)
+                self._backup_msg.configure(text="✅ 已导出 %d 个文件到：%s" % (n, dest),
+                                           text_color=C_OK_FG)
+            except Exception as e:
+                self._backup_msg.configure(text="❌ 导出失败：%s" % str(e)[:100],
+                                           text_color="#FCA5A5")
+
+        def _import_backup(self):
+            from tkinter import filedialog
+            src = filedialog.askopenfilename(parent=self, title="选择备份包",
+                                             filetypes=[("ZIP 备份包", "*.zip")])
+            if not src:
+                return
+            target = filedialog.askdirectory(parent=self, title="选择导入目标（必须是空文件夹）",
+                                             mustexist=True)
+            if not target:
+                return
+            ok, msg = import_data_bundle(src, target)
+            self._backup_msg.configure(text=("✅ " if ok else "❌ ") + msg,
+                                       text_color=(C_OK_FG if ok else "#FCA5A5"))
+            if ok:
+                for e in self._set_vars.values():
+                    e.delete(0, "end")
+                self._load_settings()
+                self._refresh_data_dir_ui()
+                self._refresh_status()
+                self._render_accounts()
+
+        def _check_update_ui(self):
+            self._update_msg.configure(text="正在检查更新…", text_color=C_FG_DIM)
+            self._btn_check.configure(state="disabled")
+
+            def work():
+                has, info, err = check_update()
+                self.after(0, lambda: self._update_result(has, info, err))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _update_result(self, has, info, err):
+            self._btn_check.configure(state="normal")
+            if err:
+                self._update_msg.configure(text="⚠ " + err, text_color=C_WARN_FG)
+                return
+            if not has:
+                self._update_msg.configure(text="✅ 当前已是最新版本（build %d）" % APP_BUILD,
+                                           text_color=C_OK_FG)
+                return
+            self._update_info = info
+            note = info["notes"][:70]
+            self._update_msg.configure(
+                text="🆕 发现 %s（build %d）%s" % (
+                    info["version"], info["build"], ("· " + note) if note else ""),
+                text_color=C_WARN_FG)
+            self._btn_update.configure(state="normal")
+
+        def _do_update(self):
+            info = getattr(self, "_update_info", None)
+            if not info:
+                return
+            self._btn_update.configure(state="disabled", text="下载中…")
+
+            def work():
+                try:
+                    new_exe = download_update(info)
+                    updater = make_update_script(new_exe, os.getpid())
+                    launch_update_script(updater)
+                    self.after(0, lambda: self._update_msg.configure(
+                        text="✅ 新版本已下载，正在关闭并重启替换…", text_color=C_OK_FG))
+                    self.after(700, self.destroy)
+                except Exception as e:
+                    msg = "❌ 更新失败：%s" % str(e)[:100]
+                    self.after(0, lambda: (
+                        self._update_msg.configure(text=msg, text_color="#FCA5A5"),
+                        self._btn_update.configure(state="normal", text="下载并重启更新")))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _show_usage(self):
+            win = ctk.CTkToplevel(self)
+            win.title("完整使用说明")
+            win.geometry("720x560")
+            win.transient(self)
+            txt = ctk.CTkTextbox(win, font=ctk.CTkFont(family=FONT, size=12),
+                                 fg_color=C_MUTED, text_color=C_FG, wrap="word")
+            txt.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+            txt.insert("1.0", USAGE_TEXT)
+            txt.configure(state="disabled")
+            ctk.CTkButton(win, text="关闭", width=100, height=34,
+                          fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
+                          command=win.destroy).pack(pady=(0, 16))
+
         # ── 页面4：帮助 ──
         def _page_help(self):
             page = ctk.CTkFrame(self.container, fg_color="transparent", corner_radius=0)
@@ -1030,14 +1442,15 @@ def run_gui(selftest_page=None):
                               "     程序填本 exe 完整路径，参数填 auto，每天定时运行\n"
                               "4. 数据默认存在 exe 旁 data\\ 目录；想放别的盘（如 D:\\WorkBuddyData），\n"
                               "     到「设置」页顶部更改即可，旧数据可自动迁移\n"
-                              "5. 杀软报警是未签名程序的常见误报，加白名单即可").pack(
+                              "5. 换设备用「设置 → 导出备份/导入备份」；zip 含明文令牌，注意保管\n"
+                              "6. 想升级程序用「设置 → 检查更新 → 下载并重启更新」\n"
+                              "7. 杀软报警是未签名程序的常见误报，加白名单即可").pack(
                 padx=20, pady=16, anchor="w")
             row = ctk.CTkFrame(page, fg_color="transparent")
             row.grid(row=2, column=0, sticky="w", pady=(12, 0))
             ctk.CTkButton(row, text="打开完整使用说明", height=40, corner_radius=10,
                           fg_color=C_MUTED, hover_color=C_BORDER, text_color=C_FG,
-                          command=lambda: open_text_file(os.path.join(BASE_DIR, "使用说明.txt"))
-                          ).pack(side="left")
+                          command=self._show_usage).pack(side="left")
             ctk.CTkButton(row, text="打开数据目录", height=40, corner_radius=10,
                           fg_color="transparent", border_width=1, border_color=C_BORDER,
                           hover_color=C_MUTED, text_color=C_FG_DIM,

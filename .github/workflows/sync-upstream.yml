@@ -1,0 +1,60 @@
+name: Sync Upstream
+
+# 每天北京时间 10:00（UTC 02:00）检查一次上游；有更新才提交，提交会触发 Build Windows EXE
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 拉取上游并替换国内版脚本
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/L0NE-6/WorkBuddy-Daily.git
+          git fetch --no-tags upstream main
+          SHA=$(git rev-parse upstream/main)
+          echo "upstream=$SHA"
+          for f in workbuddy_daily.py workbuddy_login.py requirements.txt; do
+            git show "upstream/main:$f" > "$f"
+          done
+          printf 'upstream_commit=%s\nsynced_at=%s\n' "$SHA" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > UPSTREAM_SYNC.txt
+
+      - name: 接口守卫（编译前先确认关键接口还在）
+        shell: bash
+        run: |
+          python -m py_compile workbuddy_daily.py workbuddy_login.py
+          grep -q 'WORKBUDDY_STATE_DIR' workbuddy_daily.py
+          grep -q -- '--refresh' workbuddy_daily.py
+          grep -q 'def send_sms' workbuddy_login.py
+          grep -q 'def verify_rt' workbuddy_login.py
+          echo "关键接口检查通过"
+
+      - name: 有变化才提交（触发自动编译）
+        shell: bash
+        run: |
+          git add workbuddy_daily.py workbuddy_login.py requirements.txt UPSTREAM_SYNC.txt
+          if git diff --cached --quiet; then
+            echo "上游无变化，跳过"
+          else
+            SHA=$(git rev-parse upstream/main)
+            git commit -m "chore: sync upstream $SHA"
+            git push origin HEAD:main
+            echo "已提交上游同步，编译工作流将自动启动"
+          fi

@@ -5,10 +5,13 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -16,12 +19,18 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: 写入本次构建号
+        shell: pwsh
+        run: |
+          python -c "import pathlib; p=pathlib.Path('launcher.py'); s=p.read_text(encoding='utf-8'); old='APP_BUILD = 0'; assert old in s, 'APP_BUILD 锚点丢失'; p.write_text(s.replace(old, 'APP_BUILD = ${{ github.run_number }}', 1), encoding='utf-8')"
+          Select-String -Path launcher.py -Pattern 'APP_BUILD = ' | Select-Object -First 1
+
       - name: 安装打包依赖
         run: pip install --no-cache-dir pyinstaller requests websocket-client customtkinter
 
       - name: PyInstaller 单文件打包（无控制台 GUI）
         run: >
-          pyinstaller --onefile --noconsole --clean
+          pyinstaller --onefile --noconsole --clean --noconfirm
           --name WorkBuddyDaily
           --collect-all customtkinter
           --hidden-import workbuddy_daily
@@ -32,7 +41,7 @@ jobs:
         shell: pwsh
         run: |
           $g = Start-Process -FilePath ".\dist\WorkBuddyDaily.exe" -PassThru
-          Start-Sleep -Seconds 6
+          Start-Sleep -Seconds 8
           if ($g.HasExited) { Write-Host "GUI 启动即退出，崩溃"; exit 1 }
           Write-Host "GUI 进程存活正常，关闭"
           Stop-Process -Id $g.Id -Force
@@ -45,9 +54,47 @@ jobs:
           if (-not $logs) { Write-Host "未生成日志目录"; exit 1 }
           Get-Content $logs[0].FullName -Encoding UTF8
 
-      - name: 上传 exe
+      - name: 生成版本清单
+        shell: pwsh
+        run: |
+          $exe = "dist\WorkBuddyDaily.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $tag = "v2.2-build${{ github.run_number }}"
+          $meta = @{
+            build = ${{ github.run_number }}
+            version = "v2.2"
+            tag = $tag
+            sha256 = $hash
+            size = $size
+            notes = "同步上游脚本；新增检查更新、数据备份迁移，修复若干界面问题"
+            exe_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/WorkBuddyDaily.exe"
+          }
+          $json = $meta | ConvertTo-Json -Depth 4
+          [IO.File]::WriteAllText("version.json", $json, [Text.UTF8Encoding]::new($false))
+          Get-Content version.json -Encoding UTF8
+
+      - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: WorkBuddyDaily-windows-x64
-          path: dist/WorkBuddyDaily.exe
+          path: |
+            dist/WorkBuddyDaily.exe
+            version.json
           if-no-files-found: error
+
+      - name: 发布 Release（供程序检查更新）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.2-build${{ github.run_number }}
+          name: WorkBuddyDaily v2.2 (build ${{ github.run_number }})
+          body: |
+            自动构建：上游 WorkBuddy-Daily 国内版脚本 + GUI 启动器。
+            本仓库只存代码与 exe，不含任何用户隐私数据。
+            客户端通过 version.json 校验 SHA256 后自行替换更新。
+          files: |
+            dist/WorkBuddyDaily.exe
+            version.json
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
