@@ -1098,7 +1098,8 @@ def run_gui(selftest_page=None):
                 self.set_msg("⚠ 请先输入收到的验证码", ok=False)
                 self.e_code.focus_set()
                 return
-            self.btn_login.configure(state="disabled", text="登录中…")
+            self._set_busy(True)
+            self.btn_login.configure(text="登录中…")
             self.set_msg("正在登录…")
 
             def work():
