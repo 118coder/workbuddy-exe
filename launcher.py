@@ -167,6 +167,7 @@ resolve_data_dir()
 APP_NAME = "WorkBuddy 签到工具"
 APP_VER = "v2.2"
 APP_BUILD = 0          # 云端编译时由 CI 替换成 github.run_number；本机源码恒为 0
+SELFTEST_LOGIN_PHONE = ""   # 开发用：非空时启动即自动打开登录弹窗并点发送
 UPDATE_REPO = "118coder/workbuddy-exe"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 EXPORT_FORMAT = "workbuddy-data"
@@ -1033,6 +1034,17 @@ def run_gui(selftest_page=None):
             self.protocol("WM_DELETE_WINDOW", self._on_close)
             if not selftest_page:
                 self.after(1800, self._check_update_ui)   # 启动后静默检查一次，有新版本只在设置页提示，不自动下载
+            if SELFTEST_LOGIN_PHONE:
+                self.after(900, self._selftest_login)
+
+        def _selftest_login(self):
+            """开发用：自动打开登录弹窗并点一次发送，用于验证窗口模式下的报错链路"""
+            try:
+                dlg = SmsDialog(self, on_saved=self._refresh_status)
+                dlg.e_phone.insert(0, SELFTEST_LOGIN_PHONE)
+                dlg.after(500, dlg.send_sms)
+            except Exception as e:
+                log_login_event("自检打开弹窗失败", [repr(e)])
 
         def _on_close(self):
             if self._running and getattr(self, "_proc", None) and self._proc.poll() is None:
@@ -1740,6 +1752,10 @@ def main():
         cli_auto()
     elif mode in ("sendcode", "login"):
         cli_sms(mode, argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "")
+    elif mode == "selftest-login":
+        globals()["SELFTEST_LOGIN_PHONE"] = argv[1] if len(argv) > 1 else ""
+        startup_diagnostic()
+        run_gui("账号")
     elif mode == "selftest":
         arg = argv[1] if len(argv) > 1 else None
         alias = {"signin": "签到", "accounts": "账号", "settings": "设置", "help": "帮助"}
