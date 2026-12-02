@@ -83,11 +83,20 @@ jobs:
             version.json
           if-no-files-found: error
 
+      - name: 读取版本清单（保证 Release tag 与 version.json 一致）
+        id: meta
+        shell: pwsh
+        run: |
+          $j = Get-Content version.json -Raw | ConvertFrom-Json
+          "tag=$($j.tag)" >> $env:GITHUB_OUTPUT
+          "version=$($j.version)" >> $env:GITHUB_OUTPUT
+          Write-Host "tag=$($j.tag) version=$($j.version)"
+
       - name: 发布 Release（供程序检查更新）
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2-build${{ github.run_number }}
-          name: WorkBuddyDaily v2.2 (build ${{ github.run_number }})
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: WorkBuddyDaily ${{ steps.meta.outputs.version }} (build ${{ github.run_number }})
           body: |
             自动构建：上游 WorkBuddy-Daily 国内版脚本 + GUI 启动器。
             本仓库只存代码与 exe，不含任何用户隐私数据。
