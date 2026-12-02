@@ -13,7 +13,8 @@ CustomTkinter）打包成双击即用的 Windows **图形界面**单文件 exe�
 2. push 自动触发 `Build Windows EXE`：写入构建号 → PyInstaller 打包 → 冒烟测试 →
    生成 `version.json` → 上传 Artifact 并发布 Release；
 3. exe 启动后静默检查一次更新；用户点「设置 → 检查更新 → 下载并重启更新」后，
-   从公开 Release 下载 exe、校验 SHA256、生成 cmd 脚本等待旧进程退出 → 替换 → 重启。
+   优先从 `dist` 分支的 raw 地址高速下载 exe，失败再退回 Release 资产接口；
+   两路都校验 SHA256，然后生成 cmd 脚本等待旧进程退出 → 替换 → 重启。
    （已处理 PyInstaller 6.x 的 `PYINSTALLER_RESET_ENVIRONMENT` 兼容问题）
 
 ## 主要功能

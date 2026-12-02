@@ -23,6 +23,7 @@ jobs:
           python-version: '3.12'
 
       - name: 拉取上游并替换国内版脚本
+        id: fetch
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
@@ -30,13 +31,21 @@ jobs:
           git remote add upstream https://github.com/L0NE-6/WorkBuddy-Daily.git
           git fetch --no-tags upstream main
           SHA=$(git rev-parse upstream/main)
-          echo "upstream=$SHA"
+          OLD=$(sed -n 's/^upstream_commit=//p' UPSTREAM_SYNC.txt 2>/dev/null || true)
+          echo "upstream=$SHA recorded=$OLD"
+          if [ "$SHA" = "$OLD" ]; then
+            echo "上游无新提交，跳过"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           for f in workbuddy_daily.py workbuddy_login.py requirements.txt; do
             git show "upstream/main:$f" > "$f"
           done
           printf 'upstream_commit=%s\nsynced_at=%s\n' "$SHA" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > UPSTREAM_SYNC.txt
 
       - name: 接口守卫（编译前先确认关键接口还在）
+        if: steps.fetch.outputs.changed == 'true'
         shell: bash
         run: |
           python -m py_compile workbuddy_daily.py workbuddy_login.py
@@ -47,6 +56,7 @@ jobs:
           echo "关键接口检查通过"
 
       - name: 有变化才提交（触发自动编译）
+        if: steps.fetch.outputs.changed == 'true'
         shell: bash
         run: |
           git add workbuddy_daily.py workbuddy_login.py requirements.txt UPSTREAM_SYNC.txt

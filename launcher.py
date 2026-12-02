@@ -355,10 +355,10 @@ def open_text_file(path):
 
 # ══════════════════════════ 检查更新 / 自替换 ══════════════════════════
 
-def _http_get(url, timeout=15):
+def _http_get(url, timeout=15, accept="application/vnd.github+json"):
     req = urllib.request.Request(url, headers={
         "User-Agent": "WorkBuddyDaily/%s" % APP_VER,
-        "Accept": "application/vnd.github+json",
+        "Accept": accept,
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
@@ -371,16 +371,31 @@ def check_update():
         assets = {}
         for a in release.get("assets") or []:
             if a.get("state") == "uploaded" and a.get("name"):
-                assets[a["name"]] = a.get("browser_download_url")
-        manifest_url = assets.get("version.json")
-        if not manifest_url:
-            return False, None, "最新发布里没有版本清单"
-        meta = json.loads(_http_get(manifest_url).decode("utf-8"))
+                # 优先用 API 资产地址：本机网络可能连不上 github.com/releases/download，
+                # 但 api.github.com 可用；API 地址会自动 302 到实际文件。
+                assets[a["name"]] = a.get("url") or a.get("browser_download_url")
+        # 优先读 raw 加速分支；读不到再退回 Release 资产接口
+        raw_base = "https://raw.githubusercontent.com/%s/dist/" % UPDATE_REPO
+        manifest_urls = [raw_base + "version.json?t=%d" % int(time.time())]
+        if assets.get("version.json"):
+            manifest_urls.append(assets["version.json"])
+        meta = None
+        for u in manifest_urls:
+            try:
+                meta = json.loads(_http_get(u, accept="application/octet-stream").decode("utf-8"))
+                break
+            except Exception:
+                continue
+        if not meta:
+            return False, None, "读不到版本清单（raw 与 Release 都不可用）"
         build = int(meta.get("build") or 0)
         if build <= APP_BUILD:
             return False, None, None
-        url = assets.get("WorkBuddyDaily.exe") or meta.get("exe_url") or ""
-        if not url:
+        urls = [raw_base + "WorkBuddyDaily.exe"]
+        for u in (meta.get("exe_url"), assets.get("WorkBuddyDaily.exe")):
+            if u and u not in urls:
+                urls.append(u)
+        if len(urls) == 1:
             return False, None, "发布包里找不到 exe 下载地址"
         return True, {
             "build": build,
@@ -389,7 +404,8 @@ def check_update():
             "sha256": (meta.get("sha256") or "").lower(),
             "size": int(meta.get("size") or 0),
             "notes": (meta.get("notes") or "").strip(),
-            "url": url,
+            "urls": urls,
+            "url": urls[0],
         }, None
     except Exception as e:
         return False, None, "检查更新失败：%s" % str(e)[:100]
@@ -404,32 +420,36 @@ def _sha256_of(path):
 
 
 def download_update(info):
-    """下载到数据目录 updates\\ 并校验 SHA256，返回新 exe 的完整路径"""
+    """下载到数据目录 updates\\ 并校验 SHA256；raw 加速地址失败就退回 API 资产接口"""
     dest_dir = os.path.join(DATA_DIR, "updates")
     os.makedirs(dest_dir, exist_ok=True)
     path = os.path.join(dest_dir, "WorkBuddyDaily-%s.exe" % info["build"])
-    req = urllib.request.Request(info["url"], headers={"User-Agent": "WorkBuddyDaily/%s" % APP_VER})
-    try:
-        with urllib.request.urlopen(req, timeout=180) as resp, open(path, "wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-        if info.get("sha256") and _sha256_of(path) != info["sha256"]:
-            os.remove(path)
-            raise RuntimeError("下载文件校验失败（SHA256 不一致，已丢弃）")
-        if info.get("size") and os.path.getsize(path) != info["size"]:
-            os.remove(path)
-            raise RuntimeError("下载文件大小不对，已丢弃")
-    except Exception:
-        if os.path.exists(path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        raise
-    return path
+    errors = []
+    for url in info.get("urls") or [info["url"]]:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "WorkBuddyDaily/%s" % APP_VER,
+                "Accept": "application/octet-stream",
+            })
+            with urllib.request.urlopen(req, timeout=120) as resp, open(path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            if info.get("sha256") and _sha256_of(path) != info["sha256"]:
+                raise RuntimeError("SHA256 不一致")
+            if info.get("size") and os.path.getsize(path) != info["size"]:
+                raise RuntimeError("文件大小不对")
+            return path
+        except Exception as e:
+            errors.append(str(e)[:60])
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    raise RuntimeError("所有下载地址都失败：%s" % "；".join(errors[:2]))
 
 
 def make_update_script(new_exe, pid):
@@ -455,7 +475,7 @@ goto wait
 :replace
 ping -n 2 127.0.0.1 >NUL
 del "%%OLD%%.old" >NUL 2>&1
-ren "%%OLD%%" "%%OLD%%.old" >NUL 2>&1
+move /Y "%%OLD%%" "%%OLD%%.old" >NUL 2>&1
 if errorlevel 1 goto direct
 move /Y "%%NEW%%" "%%OLD%%" >NUL
 if errorlevel 1 goto fail

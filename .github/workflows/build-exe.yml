@@ -98,3 +98,17 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 同步到 dist 分支（客户端优先从 raw 高速下载）
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B dist
+          Copy-Item "dist\WorkBuddyDaily.exe" "WorkBuddyDaily.exe" -Force
+          git add -f WorkBuddyDaily.exe version.json
+          git commit -m "chore: publish build ${{ github.run_number }} [skip ci]" || Write-Host "内容无变化"
+          git push origin dist --force
+          Write-Host "dist 分支已更新：https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/dist/WorkBuddyDaily.exe"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
