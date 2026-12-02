@@ -908,7 +908,11 @@ def run_gui(selftest_page=None):
             for n, b in self._nav_btns.items():
                 b.configure(fg_color=(C_PRIMARY if n == name else "transparent"),
                             text_color=(C_ON_PRIMARY if n == name else C_FG_DIM))
-            self._pages[name].tkraise()
+            p = self._pages[name]
+            # CTkScrollableFrame 把 grid() 重定向到了 _parent_frame，却没有重定向 tkraise()；
+            # 直接 raise 它自己只会抬高画布里的内层 frame，真正的外壳仍在底下，导致
+            # 侧栏高亮已切到「设置」但画面还停在上一页。这里统一 raise 真正的外壳。
+            (getattr(p, "_parent_frame", None) or p).tkraise()
             if name == "账号":
                 self._render_accounts()
 
