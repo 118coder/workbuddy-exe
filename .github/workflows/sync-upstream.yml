@@ -39,7 +39,9 @@ jobs:
             exit 0
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          for f in workbuddy_daily.py workbuddy_login.py requirements.txt; do
+          # 注意：workbuddy_login.py 已被本项目改造（新增浏览器登录 browser_login，
+          # 绕开短信风控），不再用上游版本覆盖，否则登录修复会被冲掉。
+          for f in workbuddy_daily.py requirements.txt; do
             git show "upstream/main:$f" > "$f"
           done
           printf 'upstream_commit=%s\nsynced_at=%s\n' "$SHA" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > UPSTREAM_SYNC.txt
@@ -53,13 +55,14 @@ jobs:
           grep -q -- '--refresh' workbuddy_daily.py
           grep -q 'def send_sms' workbuddy_login.py
           grep -q 'def verify_rt' workbuddy_login.py
+          grep -q 'def browser_login' workbuddy_login.py
           echo "关键接口检查通过"
 
       - name: 有变化才提交（触发自动编译）
         if: steps.fetch.outputs.changed == 'true'
         shell: bash
         run: |
-          git add workbuddy_daily.py workbuddy_login.py requirements.txt UPSTREAM_SYNC.txt
+          git add workbuddy_daily.py requirements.txt UPSTREAM_SYNC.txt
           if git diff --cached --quiet; then
             echo "上游无变化，跳过"
           else

@@ -37,31 +37,53 @@ BASE = "https://www.workbuddy.cn"
 SEND_SMS_URL = BASE + "/v2/plugin/login/send-sms"
 LOGIN_URL = BASE + "/v2/plugin/login/token"
 REFRESH_URL = "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
+# 浏览器登录（external-link 授权）：生成 state → 打开浏览器 → 轮询换 token
+AUTH_STATE_URL = BASE + "/v2/plugin/auth/state?platform=workbuddy"
+AUTH_TOKEN_URL = BASE + "/v2/plugin/auth/token?state=%s"
+AUTH_STATE_PENDING = 11217          # 服务端："login ing..."（还没登完）
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/138.0.7204.251 Safari/537.36")
+
+# 同一进程内复用连接与 Cookie：发送验证码和提交登录必须落在同一个会话里，
+# 否则服务端风控会把「验证码发给 A 会话、B 会话来用」判为异常。
+_SESSION = requests.Session()
+LAST_ERROR_CODE = None      # 最近一次接口业务码，给界面做精确提示
+LAST_ERROR_MSG = ""
 
 
 def _headers():
     return {"Content-Type": "application/json", "Accept": "application/json, text/plain, */*",
-            "Origin": BASE, "Referer": BASE + "/", "User-Agent": UA}
+            "Origin": BASE, "Referer": BASE + "/", "User-Agent": UA,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            # 插件调用官方的免鉴权标记（与官方 SDK 一致），避免被当成匿名可疑请求
+            "X-No-Authorization": "true", "X-No-User-Id": "true",
+            "X-No-Enterprise-Id": "true", "X-No-Department-Info": "true"}
+
+
+def _remember_error(code, msg):
+    global LAST_ERROR_CODE, LAST_ERROR_MSG
+    LAST_ERROR_CODE, LAST_ERROR_MSG = code, str(msg or "")
 
 
 def send_sms(phone):
     """发送短信验证码。返回 (ok, 提示信息)"""
     print("[2/5] 发送短信验证码到 %s ..." % phone)
     try:
-        r = requests.post(SEND_SMS_URL, headers=_headers(), json={"phone": phone},
+        r = _SESSION.post(SEND_SMS_URL, headers=_headers(), json={"phone": phone},
                           timeout=20, verify=False)
         d = r.json()
     except Exception as e:
         print("  ⚠️ 发送请求异常: %s" % str(e)[:80])
+        _remember_error(None, str(e)[:80])
         return False, str(e)[:80]
     if d.get("code") == 0:
         exp = (d.get("data") or {}).get("expires_in", 300)
         print("  ✅ 验证码已发送 (有效期 %s 秒)" % exp)
+        _remember_error(0, "")
         return True, ""
     msg = d.get("msg", "未知错误")
     print("  ❌ 发送失败: %s" % msg)
+    _remember_error(d.get("code"), msg)
     low = str(msg).lower()
     if "keycloak spi" in low or "400" in low:
         print("  💡 手机号可能格式有误，或该号码暂不支持短信登录")
@@ -74,18 +96,23 @@ def login(phone, sms_code):
     """用手机号+验证码登录，返回 dict 或 None"""
     print("[3/5] 提交登录...")
     try:
-        r = requests.post(LOGIN_URL, headers=_headers(),
+        r = _SESSION.post(LOGIN_URL, headers=_headers(),
                           json={"login_method": "phone", "phone": phone, "sms_code": sms_code},
                           timeout=30, verify=False)
         d = r.json()
     except Exception as e:
         print("  ❌ 登录请求异常: %s" % str(e)[:80])
+        _remember_error(None, str(e)[:80])
         return None
     if d.get("code") != 0:
         msg = d.get("msg", "未知错误")
         print("  ❌ 登录失败: %s" % msg)
+        _remember_error(d.get("code"), msg)
         low = str(msg).lower()
-        if "code" in low or "验证码" in str(msg) or "expire" in low:
+        if "risk_control" in low or "12154" in str(d.get("code")) or "风控" in str(msg):
+            print("  💡 服务端风控拦截（不是验证码错误）。改用「浏览器登录」可绕过；"
+                  "或等 10~30 分钟、期间不要再点发送/登录")
+        elif "code" in low or "验证码" in str(msg) or "expire" in low:
             print("  💡 验证码可能已过期或输入有误，请重新发送后尽快输入")
         return None
     data = d.get("data") or {}
@@ -180,6 +207,132 @@ def verify_rt(rt, at=""):
     return False, "", ""
 
 
+def _open_url(url):
+    """用系统默认浏览器打开链接，返回是否成功"""
+    try:
+        if os.name == "nt":
+            os.startfile(url)          # noqa: S606 - 打开浏览器，不是执行程序
+            return True
+    except Exception as e:
+        print("  ⚠️ startfile 打开失败: %s" % str(e)[:80])
+    try:
+        import webbrowser
+        return bool(webbrowser.open(url, new=2))
+    except Exception as e:
+        print("  ⚠️ webbrowser 打开失败: %s" % str(e)[:80])
+    return False
+
+
+def account_from_token(at):
+    """从 AT 里取账号标识（手机号/昵称），用于 tokens.txt 的第一列"""
+    payload = _jwt(at)
+    for key in ("preferred_username", "phone_number", "email", "nickname", "sub"):
+        val = str(payload.get(key) or "").strip()
+        if val:
+            return val
+    return "account"
+
+
+def browser_login(timeout=300, open_browser=True, on_status=None, should_stop=None, on_url=None):
+    """浏览器登录（官方 external-link 授权流程，推荐）
+
+    1) POST /v2/plugin/auth/state 拿到 state + authUrl
+    2) 打开浏览器让用户自己登录（微信扫码 / 手机号 / 邮箱都行）
+    3) 每 2 秒轮询 /v2/plugin/auth/token?state=... 直到服务端下发 AT/RT
+
+    返回 (result_dict|None, 错误说明, auth_url)
+    """
+    def status(msg):
+        print("  " + msg)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    global LAST_ERROR_CODE, LAST_ERROR_MSG
+    LAST_ERROR_CODE, LAST_ERROR_MSG = None, ""
+
+    print("[1/4] 申请登录链接...")
+    try:
+        r = _SESSION.post(AUTH_STATE_URL, headers=_headers(), json={}, timeout=25, verify=False)
+        d = r.json()
+    except Exception as e:
+        msg = "申请登录链接失败: %s" % str(e)[:100]
+        print("  ❌ " + msg)
+        _remember_error(None, msg)
+        return None, msg, ""
+
+    if d.get("code") != 0:
+        msg = "申请登录链接失败: %s" % d.get("msg", "未知错误")
+        print("  ❌ " + msg)
+        _remember_error(d.get("code"), d.get("msg"))
+        return None, msg, ""
+
+    data = d.get("data") or {}
+    state = str(data.get("state") or "").strip()
+    auth_url = str(data.get("authUrl") or "").strip()
+    if not state or not auth_url:
+        msg = "接口没有返回登录地址，请重试"
+        print("  ❌ " + msg)
+        _remember_error(d.get("code"), msg)
+        return None, msg, ""
+
+    print("[2/4] 登录地址: %s" % auth_url)
+    if on_url:
+        try:
+            on_url(auth_url)
+        except Exception:
+            pass
+    if open_browser:
+        status("🌐 已打开浏览器，请在页面里完成登录（微信扫码 / 手机号 / 邮箱都可以）")
+        if not _open_url(auth_url):
+            status("⚠️ 浏览器没自动打开，请手动复制上面的链接到浏览器访问")
+
+    print("[3/4] 等待浏览器登录完成...")
+    deadline = time.time() + max(30, int(timeout))
+    last_note = 0
+    while time.time() < deadline:
+        if should_stop and should_stop():
+            return None, "已取消登录", auth_url
+        time.sleep(2)
+        try:
+            r = _SESSION.get(AUTH_TOKEN_URL % state, headers=_headers(), timeout=15, verify=False)
+            d = r.json()
+        except Exception as e:
+            print("  ⚠️ 轮询异常: %s" % str(e)[:80])
+            continue
+        code = d.get("code")
+        if code == 0:
+            inner = d.get("data") or {}
+            at = inner.get("accessToken") or inner.get("access_token") or ""
+            rt = inner.get("refreshToken") or inner.get("refresh_token") or ""
+            if not at or not rt:
+                msg = "服务端返回的凭据不完整，请重试"
+                print("  ❌ " + msg)
+                _remember_error(code, msg)
+                return None, msg, auth_url
+            who = account_from_token(at)
+            print("[4/4] ✅ 浏览器登录成功，账号: %s" % who)
+            _remember_error(0, "")
+            return {"phone": who, "accessToken": at, "refreshToken": rt, "raw": inner}, "", auth_url
+        if code == AUTH_STATE_PENDING:
+            left = int(deadline - time.time())
+            if time.time() - last_note >= 15:
+                last_note = time.time()
+                status("⏳ 等待浏览器完成登录（剩余约 %d 秒）" % max(0, left))
+            continue
+        msg = "登录失败: %s" % d.get("msg", "未知错误")
+        print("  ❌ " + msg)
+        _remember_error(code, d.get("msg"))
+        return None, msg, auth_url
+
+    msg = "等待超时（%d 秒）——浏览器里没完成登录，可重试" % int(timeout)
+    print("  ❌ " + msg)
+    _remember_error(None, msg)
+    return None, msg, auth_url
+
+
 def main():
     print("╔══════════════════════════════════════════════╗")
     print("║ 🔐 WorkBuddy 短信验证码登录工具 (插件接口版)   ║")
@@ -188,6 +341,25 @@ def main():
 
     args = [a for a in sys.argv[1:] if a != "--verify"]
     do_verify = "--verify" in sys.argv
+    do_browser = "--browser" in sys.argv
+    args = [a for a in args if a != "--browser"]
+
+    if do_browser:
+        res, err, _url = browser_login()
+        if not res:
+            print("\n❌ %s" % err)
+            return 1
+        phone = res["phone"]
+        at, rt = res["accessToken"], res["refreshToken"]
+        errors = validate_credentials(at, rt)
+        if errors:
+            for error in errors:
+                print("  ❌ %s" % error)
+            return 1
+        print("✅ 将下面的值追加到 WORKBUDDY_REFRESH_TOKEN 变量")
+        print("%s:%s:%s" % (phone, at, rt))
+        return 0
+
     phone = args[0] if len(args) > 0 else ""
     sms_code = args[1] if len(args) > 1 else None
 

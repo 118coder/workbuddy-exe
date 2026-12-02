@@ -15,6 +15,7 @@ WorkBuddy 签到工具（国内版）· 图形界面版
     (无参数)                      打开图形界面
     auto                          无界面直接签到（任务计划用），日志写数据目录 logs\\
     worker --task daily|refresh   内部：由 GUI 调起，输出走 stdout
+    browserlogin [超时秒数]        命令行浏览器登录（打开浏览器，登录后自动写 tokens.txt）
     sendcode <手机号>              命令行发短信验证码（结果写数据目录 logs 下的 cli-*.log）
     login <手机号> <验证码>        命令行登录并写入 tokens.txt（结果同上看日志）
     selftest [签到|账号|设置|帮助] 开发：预填演示数据，用于界面检查
@@ -165,9 +166,11 @@ def resolve_data_dir():
 resolve_data_dir()
 
 APP_NAME = "WorkBuddy 签到工具"
-APP_VER = "v2.2"
+APP_VER = "v2.3"
 APP_BUILD = 0          # 云端编译时由 CI 替换成 github.run_number；本机源码恒为 0
 SELFTEST_LOGIN_PHONE = ""   # 开发用：非空时启动即自动打开登录弹窗并点发送
+SELFTEST_DIALOG = False     # 开发用：只打开登录弹窗，不发短信（截图检查用）
+SELFTEST_BROWSER = False    # 开发用：打开登录弹窗并自动点「用浏览器登录」
 UPDATE_REPO = "118coder/workbuddy-exe"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 EXPORT_FORMAT = "workbuddy-data"
@@ -216,8 +219,9 @@ def startup_diagnostic():
 USAGE_TEXT = """WorkBuddy 签到工具（国内版）· 使用说明
 ============================================================
 【第一次使用】
-1. 点左侧「账号」→ 右上角「＋ 添加账号（短信登录）」→ 输手机号 →
-   发送验证码 → 输入验证码 → 登录并保存。
+1. 点左侧「账号」→ 右上角「＋ 添加账号」→ 点「用浏览器登录（推荐）」，
+   在弹出的浏览器里登录（微信扫码 / 手机号 / 邮箱都行），程序会自动收尾。
+   浏览器登录不走短信，所以不会被短信风控拦；收不到验证码时优先用它。
 2. 回「签到」页 → 点「立即签到」。之后 RT 令牌会自动续期，
    理论上登录一次就够。
 
@@ -277,7 +281,7 @@ TOKENS_TEMPLATE = """# WorkBuddy 账号凭据（本文件由程序自动生成�
 # 每行一个账号，格式：手机号:AT:RT
 # AT 可以留空：手机号::RT
 # 多账号直接换行；# 开头的行是注释
-# 没有凭据？用界面上的「添加账号」短信登录，成功后本文件会自动填好
+# 没有凭据？用界面上的「添加账号 → 用浏览器登录」，成功后本文件会自动填好
 """
 
 SETTINGS_TEMPLATE = """# 可选设置：KEY=VALUE，每行一条；不需要的行保持注释即可
@@ -814,29 +818,67 @@ def run_gui(selftest_page=None):
             threading.Thread(target=run, daemon=True).start()
 
     class SmsDialog(ctk.CTkToplevel):
-        """短信验证码登录弹窗"""
+        """添加账号弹窗：浏览器登录（推荐）+ 短信验证码登录（备用）"""
         def __init__(self, master, on_saved):
             super().__init__(master)
             self.on_saved = on_saved
             self._countdown = None
-            self.title("添加账号 · 短信登录")
-            self.geometry("420x330")
+            self._browser_stop = False
+            self._busy = False
+            self.title("添加账号")
+            self.geometry("460x560")
             self.resizable(False, False)
             self.configure(fg_color=C_CARD)
             self.transient(master)
             self.after(120, self._grab)
 
-            pad = {"padx": 24, "pady": (8, 4), "anchor": "w"}
-            ctk.CTkLabel(self, text="添加账号（短信验证码登录）",
+            ctk.CTkLabel(self, text="添加账号",
                          font=ctk.CTkFont(family=FONT, size=16, weight="bold"),
                          text_color=C_FG).pack(padx=24, pady=(20, 2), anchor="w")
-            ctk.CTkLabel(self, text="凭据保存到数据目录的 tokens.txt，同手机号自动覆盖",
+            ctk.CTkLabel(self, text="凭据保存到数据目录的 tokens.txt，同账号自动覆盖",
                          font=ctk.CTkFont(family=FONT, size=12),
-                         text_color=C_FG_DIM).pack(padx=24, pady=(0, 12), anchor="w")
+                         text_color=C_FG_DIM).pack(padx=24, pady=(0, 14), anchor="w")
 
+            # ── 方式一：浏览器登录（推荐，不走短信，也不会被短信风控拦）
+            self.btn_browser = ctk.CTkButton(self, text="🌐 用浏览器登录（推荐）", height=44,
+                                             font=ctk.CTkFont(family=FONT, size=14, weight="bold"),
+                                             fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
+                                             text_color=C_ON_PRIMARY, command=self.browser_login_ui)
+            self.btn_browser.pack(fill="x", padx=24)
+            ctk.CTkLabel(self, text="会打开默认浏览器，微信扫码 / 手机号 / 邮箱都行，不用收验证码",
+                         font=ctk.CTkFont(family=FONT, size=11), wraplength=410,
+                         text_color=C_FG_DIM).pack(padx=24, pady=(4, 0), anchor="w")
+
+            self._auth_url = ""
+            self.row_open = ctk.CTkFrame(self, fg_color="transparent")
+            self.row_open.pack(fill="x", padx=24, pady=(4, 0))
+            self.btn_open = ctk.CTkButton(self.row_open, text="重新打开浏览器", width=128, height=28,
+                                          font=ctk.CTkFont(family=FONT, size=11),
+                                          fg_color="transparent", border_width=1,
+                                          border_color=C_BORDER, hover_color=C_MUTED,
+                                          text_color=C_FG_DIM, state="disabled",
+                                          command=self.reopen_browser)
+            self.btn_open.pack(side="left")
+            self.btn_copy = ctk.CTkButton(self.row_open, text="复制登录链接", width=118, height=28,
+                                          font=ctk.CTkFont(family=FONT, size=11),
+                                          fg_color="transparent", border_width=1,
+                                          border_color=C_BORDER, hover_color=C_MUTED,
+                                          text_color=C_FG_DIM, state="disabled",
+                                          command=self.copy_auth_url)
+            self.btn_copy.pack(side="left", padx=(8, 0))
+
+            self.b_status = ctk.CTkLabel(self, text="", justify="left", wraplength=410,
+                                         font=ctk.CTkFont(family=FONT, size=12))
+            self.b_status.pack(fill="x", padx=24, pady=(6, 0))
+
+            ctk.CTkLabel(self, text="──────────  或者用短信验证码  ──────────",
+                         font=ctk.CTkFont(family=FONT, size=11),
+                         text_color=C_BORDER).pack(pady=(14, 8))
+
+            pad = {"padx": 24, "pady": (4, 4), "anchor": "w"}
             ctk.CTkLabel(self, text="手机号", font=ctk.CTkFont(family=FONT, size=12),
                          text_color=C_FG_DIM).pack(**pad)
-            self.e_phone = ctk.CTkEntry(self, height=40, font=ctk.CTkFont(family=FONT, size=14),
+            self.e_phone = ctk.CTkEntry(self, height=38, font=ctk.CTkFont(family=FONT, size=14),
                                         fg_color=C_MUTED, border_color=C_BORDER)
             self.e_phone.pack(fill="x", padx=24)
 
@@ -845,22 +887,23 @@ def run_gui(selftest_page=None):
             row.grid_columnconfigure(0, weight=1)
             ctk.CTkLabel(row, text="短信验证码", font=ctk.CTkFont(family=FONT, size=12),
                          text_color=C_FG_DIM).grid(row=0, column=0, sticky="w")
-            self.btn_send = ctk.CTkButton(row, text="发送验证码", width=120, height=34,
+            self.btn_send = ctk.CTkButton(row, text="发送验证码", width=120, height=32,
                                           fg_color=C_MUTED, hover_color=C_BORDER,
                                           text_color=C_FG, command=self.send_sms)
             self.btn_send.grid(row=1, column=1, sticky="e", pady=(4, 0), padx=(12, 0))
-            self.e_code = ctk.CTkEntry(row, height=40, font=ctk.CTkFont(family=FONT, size=14),
+            self.e_code = ctk.CTkEntry(row, height=38, font=ctk.CTkFont(family=FONT, size=14),
                                        fg_color=C_MUTED, border_color=C_BORDER)
             self.e_code.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-            self.btn_login = ctk.CTkButton(self, text="登录并保存", height=42,
-                                           font=ctk.CTkFont(family=FONT, size=14, weight="bold"),
-                                           fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
-                                           text_color=C_ON_PRIMARY, command=self.do_login)
-            self.btn_login.pack(fill="x", padx=24, pady=(16, 4))
+            self.btn_login = ctk.CTkButton(self, text="登录并保存", height=38,
+                                           font=ctk.CTkFont(family=FONT, size=13),
+                                           fg_color="transparent", border_width=1,
+                                           border_color=C_BORDER, hover_color=C_MUTED,
+                                           text_color=C_FG, command=self.do_login)
+            self.btn_login.pack(fill="x", padx=24, pady=(12, 4))
 
             self.msg = ctk.CTkLabel(self, text="", justify="left",
-                                    font=ctk.CTkFont(family=FONT, size=12), wraplength=360)
+                                    font=ctk.CTkFont(family=FONT, size=12), wraplength=410)
             self.msg.pack(fill="x", padx=24, pady=(2, 12))
 
             self.e_phone.bind("<Return>", lambda e: self.send_sms())
@@ -875,9 +918,124 @@ def run_gui(selftest_page=None):
             except Exception:
                 pass
 
+        def destroy(self):
+            self._browser_stop = True     # 让后台轮询线程尽快退出
+            try:
+                super().destroy()
+            except Exception:
+                pass
+
         def set_msg(self, text, ok=None):
             color = C_FG_DIM if ok is None else (C_OK_FG if ok else "#FCA5A5")
             self.msg.configure(text=text, text_color=color)
+
+        def _set_busy(self, busy):
+            self._busy = busy
+            state = "disabled" if busy else "normal"
+            for btn in (self.btn_browser, self.btn_send, self.btn_login):
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
+        # ── 方式一：浏览器登录 ──────────────────────────────
+        def browser_login_ui(self):
+            if self._busy:
+                return
+            self._browser_stop = False
+            self._set_busy(True)
+            self.btn_browser.configure(text="等待浏览器登录…")
+            self.b_status.configure(text="正在申请登录链接…", text_color=C_FG_DIM)
+            self.set_msg("")
+
+            def on_status(msg):
+                try:
+                    self.after(0, lambda m=msg: self.b_status.configure(text=m, text_color=C_FG_DIM))
+                except Exception:
+                    pass
+
+            def work():
+                _ensure_std_streams()
+                clear_output_tail()
+                res, err = None, ""
+                try:
+                    import workbuddy_login as L
+                    res, err, _url = L.browser_login(
+                        timeout=300, on_status=on_status,
+                        should_stop=lambda: self._browser_stop,
+                        on_url=lambda u: self.after(0, lambda: self._got_auth_url(u)))
+                except Exception as e:
+                    err = "程序内部异常：%s" % repr(e)[:160]
+                if not res:
+                    log_login_event("浏览器登录失败", list(OUTPUT_TAIL) + ["原因: %s" % (err or "未知")], "-")
+                    self.after(0, lambda e=err: self._browser_done(False, e))
+                    return
+                at, rt = res.get("accessToken", ""), res.get("refreshToken", "")
+                phone = res.get("phone") or ""
+                verified = False
+                try:
+                    vr = L.verify_rt(rt, at)
+                    verified = vr[0] if isinstance(vr, tuple) else bool(vr)
+                    if verified and isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
+                        at, rt = vr[1], vr[2]
+                except Exception as e:
+                    OUTPUT_TAIL.append("刷新校验异常: %s" % repr(e)[:140])
+                log_login_event("浏览器登录成功" if verified else "浏览器登录成功但刷新校验未通过",
+                                list(OUTPUT_TAIL) + ["AT长度: %d | RT长度: %d" % (len(at), len(rt))],
+                                mask_phone(phone) if re.fullmatch(r"1\d{10}", phone or "") else phone)
+                env_line = "%s:%s:%s" % (phone, at, rt)
+                self.after(0, lambda: self._login_done(True, env_line, verified, phone))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _got_auth_url(self, url):
+            self._auth_url = url or ""
+            if self._auth_url:
+                try:
+                    self.btn_open.configure(state="normal")
+                    self.btn_copy.configure(state="normal")
+                except Exception:
+                    pass
+
+        def reopen_browser(self):
+            if not self._auth_url:
+                return
+            try:
+                import workbuddy_login as L
+                if L._open_url(self._auth_url):
+                    self.b_status.configure(text="已再次打开浏览器，请在页面里完成登录…",
+                                            text_color=C_FG_DIM)
+                else:
+                    self.b_status.configure(text="浏览器没打开，请点「复制登录链接」手动访问",
+                                            text_color="#FCA5A5")
+            except Exception as e:
+                self.b_status.configure(text="打开失败：%s" % str(e)[:60], text_color="#FCA5A5")
+
+        def copy_auth_url(self):
+            if not self._auth_url:
+                return
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(self._auth_url)
+                self.b_status.configure(text="登录链接已复制，粘贴到浏览器打开即可",
+                                        text_color=C_FG_DIM)
+            except Exception as e:
+                self.b_status.configure(text="复制失败：%s" % str(e)[:60], text_color="#FCA5A5")
+
+        def _browser_done(self, ok, text):
+            self._set_busy(False)
+            self.btn_browser.configure(text="🌐 用浏览器登录（推荐）")
+            if ok:
+                return
+            tip = text or "登录失败"
+            low = str(tip).lower()
+            if "超时" in str(tip):
+                tip += "\n💡 浏览器里没登完，或登录后没跳回来。再点一次即可，链接会重新生成"
+            elif "取消" in str(tip):
+                tip = "已取消登录"
+            elif "风控" in str(tip) or "12154" in str(tip):
+                tip += "\n💡 等 10~30 分钟再试，期间不要反复点发送/登录"
+            self.b_status.configure(text="❌ " + tip, text_color="#FCA5A5")
 
         def send_sms(self):
             phone = self.e_phone.get().strip()
@@ -985,12 +1143,22 @@ def run_gui(selftest_page=None):
 
             threading.Thread(target=work, daemon=True).start()
 
-        def _login_done(self, ok, result, verified=True):
-            self.btn_login.configure(state="normal", text="登录并保存")
+        def _login_done(self, ok, result, verified=True, phone=None):
+            self._set_busy(False)
+            self.btn_browser.configure(text="🌐 用浏览器登录（推荐）")
+            self.btn_login.configure(text="登录并保存")
             if not ok:
                 self.set_msg("❌ " + result, ok=False)
+                low = str(result).lower()
+                if "风控" in str(result) or "12154" in str(result):
+                    self.set_msg("❌ 短信登录被服务端风控拦截（不是验证码错误）。\n"
+                                 "👉 请点上面的「用浏览器登录（推荐）」，那条路不受影响；\n"
+                                 "   或等 10~30 分钟再试，期间不要反复点发送/登录。", ok=False)
+                elif "14710" in str(result) or "attempts exceeded" in low:
+                    self.set_msg("❌ 这个验证码的尝试次数用完了，请等 5 分钟重新获取", ok=False)
                 return
-            replaced = upsert_token_line(self.e_phone.get().strip(), result)
+            phone = (phone or self.e_phone.get().strip())
+            replaced = upsert_token_line(phone, result)
             step = "更新" if replaced else "保存"
             if verified:
                 self.set_msg("✅ 登录成功，凭据已%s到 tokens.txt，可以开始签到了" % step, ok=True)
@@ -1036,6 +1204,18 @@ def run_gui(selftest_page=None):
                 self.after(1800, self._check_update_ui)   # 启动后静默检查一次，有新版本只在设置页提示，不自动下载
             if SELFTEST_LOGIN_PHONE:
                 self.after(900, self._selftest_login)
+            elif SELFTEST_DIALOG:
+                self.after(900, self.open_sms_dialog)
+            elif SELFTEST_BROWSER:
+                self.after(900, self._selftest_browser)
+
+        def _selftest_browser(self):
+            """开发用：打开弹窗并自动点一次「用浏览器登录」，验证整条 GUI 链路"""
+            try:
+                dlg = SmsDialog(self, on_saved=self._refresh_status)
+                dlg.after(800, dlg.browser_login_ui)
+            except Exception as e:
+                log_login_event("自检浏览器登录失败", [repr(e)])
 
         def _selftest_login(self):
             """开发用：自动打开登录弹窗并点一次发送，用于验证窗口模式下的报错链路"""
@@ -1165,7 +1345,7 @@ def run_gui(selftest_page=None):
             elif n == 0:
                 self._status_main.configure(text="还没配置账号", text_color=C_FG)
                 self._status_sub.configure(
-                    text="去「账号」页用短信验证码登录一次即可，30 秒搞定；\n"
+                    text="去「账号」页点「添加账号 → 用浏览器登录」，30 秒搞定；\n"
                          "之后 RT 令牌自动续期，无需重复登录。")
             else:
                 self._status_main.configure(text="就绪 · 已配置 %d 个账号" % n, text_color=C_FG)
@@ -1180,7 +1360,7 @@ def run_gui(selftest_page=None):
             if self._running:
                 return
             if len(read_token_lines()) == 0:
-                self._append_log("❌ 还没有配置任何账号：请到「账号」页先短信登录\n")
+                self._append_log("❌ 还没有配置任何账号：请到「账号」页点「添加账号」登录（推荐浏览器登录）\n")
                 self.show_page("账号")
                 return
             self._running = True
@@ -1273,7 +1453,7 @@ def run_gui(selftest_page=None):
             ctk.CTkLabel(head, text="账号管理",
                          font=ctk.CTkFont(family=FONT, size=18, weight="bold"),
                          text_color=C_FG).grid(row=0, column=0, sticky="w")
-            ctk.CTkButton(head, text="＋ 添加账号（短信登录）", height=40, corner_radius=10,
+            ctk.CTkButton(head, text="＋ 添加账号", height=40, corner_radius=10,
                           font=ctk.CTkFont(family=FONT, size=13, weight="bold"),
                           fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
                           text_color=C_ON_PRIMARY,
@@ -1309,8 +1489,9 @@ def run_gui(selftest_page=None):
             self._acc_list.delete("1.0", "end")
             lines = read_token_lines()
             if not lines:
-                self._acc_list.insert("end", "（还没有账号）\n\n点击右上角「＋ 添加账号」用短信验证码登录，\n"
-                                             "成功后凭据自动保存，回「签到」页点「立即签到」即可。")
+                self._acc_list.insert("end", "（还没有账号）\n\n点击右上角「＋ 添加账号」→「用浏览器登录（推荐）」，\n"
+                                             "在浏览器里登录一次即可；成功后凭据自动保存，\n"
+                                             "回「签到」页点「立即签到」就行。")
             else:
                 self._acc_list.insert("end", "共 %d 个账号：\n\n" % len(lines))
                 for i, line in enumerate(lines, 1):
@@ -1651,7 +1832,7 @@ def run_gui(selftest_page=None):
             card.grid(row=1, column=0, sticky="ew")
             ctk.CTkLabel(card, justify="left", text_color=C_FG_DIM,
                          font=ctk.CTkFont(family=FONT, size=13), wraplength=640,
-                         text="1. 「账号」页 → 添加账号 → 短信验证码登录（只需一次）\n"
+                         text="1. 「账号」页 → 添加账号 → 用浏览器登录（推荐，只需一次）\n"
                               "2. 回「签到」页 → 立即签到\n"
                               "3. 想每天自动签到？Windows 任务计划程序里新建任务：\n"
                               "     程序填本 exe 完整路径，参数填 auto，每天定时运行\n"
@@ -1740,6 +1921,43 @@ def cli_sms(kind, phone, code=""):
             sys.exit(1)
 
 
+def cli_browser_login(timeout=300):
+    """命令行浏览器登录：browserlogin [超时秒数]
+    打开默认浏览器完成登录 → 轮询换 token → 写 tokens.txt，全过程写 logs\\cli-*.log
+    """
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, time.strftime("cli-%Y%m%d-%H%M%S.log"))
+    with open(log_path, "w", encoding="utf-8") as logf:
+        sys.stdout = sys.stderr = logf
+        try:
+            print("模式: browserlogin | 超时: %ss" % timeout)
+            import workbuddy_login as L
+            res, err, url = L.browser_login(timeout=timeout, open_browser=True)
+            print("RESULT: url=%s" % url)
+            if not res:
+                print("RESULT: FAIL %s" % (err or "未知错误"))
+                sys.exit(1)
+            at, rt = res.get("accessToken", ""), res.get("refreshToken", "")
+            who = res.get("phone") or "account"
+            ok_v = False
+            try:
+                vr = L.verify_rt(rt, at)
+                ok_v = vr[0] if isinstance(vr, tuple) else bool(vr)
+                if ok_v and isinstance(vr, tuple) and len(vr) >= 3 and vr[1] and vr[2]:
+                    at, rt = vr[1], vr[2]
+            except Exception as e:
+                print("刷新校验异常: %s" % str(e)[:120])
+            upsert_token_line(who, "%s:%s:%s" % (who, at, rt))
+            print("RESULT: OK 凭据已写入 %s（账号=%s，刷新校验=%s）"
+                  % (TOKENS_FILE, who, "通过" if ok_v else "未通过"))
+            sys.exit(0)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print("RESULT: FAIL 异常 %s" % str(e)[:200])
+            sys.exit(1)
+
+
 # ══════════════════════════ 入口 ══════════════════════════
 
 def main():
@@ -1752,6 +1970,14 @@ def main():
         cli_auto()
     elif mode in ("sendcode", "login"):
         cli_sms(mode, argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "")
+    elif mode == "browserlogin":
+        cli_browser_login(int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 300)
+    elif mode == "selftest-browserlogin":
+        globals()["SELFTEST_BROWSER"] = True
+        run_gui("账号")
+    elif mode == "selftest-dialog":
+        globals()["SELFTEST_DIALOG"] = True
+        run_gui("账号")
     elif mode == "selftest-login":
         globals()["SELFTEST_LOGIN_PHONE"] = argv[1] if len(argv) > 1 else ""
         startup_diagnostic()

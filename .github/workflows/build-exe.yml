@@ -60,14 +60,14 @@ jobs:
           $exe = "dist\WorkBuddyDaily.exe"
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           $size = (Get-Item $exe).Length
-          $tag = "v2.2-build${{ github.run_number }}"
+          $tag = "v2.3-build${{ github.run_number }}"
           $meta = @{
             build = ${{ github.run_number }}
-            version = "v2.2"
+            version = "v2.3"
             tag = $tag
             sha256 = $hash
             size = $size
-            notes = "同步上游脚本；新增检查更新、数据备份迁移，修复若干界面问题"
+            notes = "新增浏览器登录（绕开短信风控），保留短信登录兜底；界面与日志完善"
             exe_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/WorkBuddyDaily.exe"
           }
           $json = $meta | ConvertTo-Json -Depth 4
