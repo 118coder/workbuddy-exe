@@ -1638,8 +1638,10 @@ def run_gui(selftest_page=None):
             ctk.CTkLabel(tips, justify="left", text_color=C_FG_DIM,
                          font=ctk.CTkFont(family=FONT, size=12),
                          text="· 每行一个账号，格式 手机号:AT:RT；RT 由程序自动轮换续期，理论上无需再次登录\n"
+                              "· 保存时会同时写入令牌池（wb_refresh_tokens.json），跑任务前自动对齐，\n"
+                              "  所以不会出现「显示已登录、签到却报 401」\n"
                               "· 需要手工修改时点「编辑凭据文件」，改完保存即可\n"
-                              "· 手机号在界面上会打码显示，完整凭据只存在本机 tokens.txt").pack(
+                              "· 手机号在界面上会打码显示，完整凭据只存在本机数据目录").pack(
                 padx=16, pady=10, anchor="w")
             row = ctk.CTkFrame(tips, fg_color="transparent")
             row.pack(fill="x", padx=16, pady=(0, 12))
