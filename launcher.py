@@ -25,6 +25,7 @@ import sys
 import re
 import json
 import time
+import base64
 import queue
 import shutil
 import threading
@@ -354,12 +355,151 @@ def read_token_lines():
     return out
 
 
+def list_accounts():
+    """列出已有账号 [(显示名, 是否有RT)]。
+
+    令牌池是签到脚本的权威来源，优先用它；没有池才回退到 tokens.txt。
+    （脚本续期后会把 tokens.txt 重写成「AT@AT」形式，直接按行解析会显示成一串乱码）
+    """
+    out = []
+    path = _refresh_store_path()
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                store = json.load(f)
+            if isinstance(store, dict):
+                for key, ent in store.items():
+                    if not isinstance(ent, dict):
+                        continue
+                    out.append((str(key), bool(ent.get("refresh_token"))))
+                if out:
+                    return out
+        except Exception:
+            pass
+    for line in read_token_lines():
+        parts = line.split(":", 2)
+        name = parts[0] if parts else ""
+        has_rt = len(parts) >= 3 and bool(parts[2].strip())
+        out.append((name, has_rt))
+    return out
+
+
 def mask_phone(phone):
     return phone[:3] + "****" + phone[-4:] if len(phone) >= 8 else (phone or "未知名")
 
 
+def _refresh_store_path():
+    return os.path.join(DATA_DIR, "wb_refresh_tokens.json")
+
+
+def _jwt_iat(tok):
+    """取 JWT 的签发时间（秒）；解析失败返回 0。用来判断两份凭据谁更新。"""
+    try:
+        seg = str(tok or "").split(".")
+        if len(seg) != 3:
+            return 0
+        seg[1] += "=" * (-len(seg[1]) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(seg[1])).get("iat") or 0)
+    except Exception:
+        return 0
+
+
+def sync_refresh_store(phone, at, rt):
+    """把最新凭据同步进 wb_refresh_tokens.json（签到脚本的权威来源）。
+
+    背景（2026-12-05 定位）：签到脚本 load_accounts() 优先读令牌池，而界面保存
+    只写 tokens.txt，导致池里一直是旧 RT —— 启动即 401 / 12153 revoked。
+    这里在保存凭据时同步池子，保证两边一致；带跨进程文件锁，避免和脚本互相覆盖。
+    """
+    path = _refresh_store_path()
+    if not phone or not rt:
+        return False
+    lock_path = path + ".lock"
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        fd = None
+    try:
+        if fd is not None:
+            try:
+                import msvcrt
+                deadline = time.time() + 5
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.time() > deadline:
+                            break
+                        time.sleep(0.05)
+            except Exception:
+                pass
+        store = {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    store = json.load(f)
+                if not isinstance(store, dict):
+                    store = {}
+            except Exception:
+                store = {}
+        ent = store.get(phone)
+        if isinstance(ent, dict):
+            if ent.get("refresh_token") == rt:
+                return False        # 完全一致，不写盘、不动时间戳
+            if _jwt_iat(ent.get("refresh_token")) > _jwt_iat(rt):
+                # 池里的 RT 比要写的还新（脚本刚续期过）：保留池里的，别拿旧的回滚
+                return False
+        store[phone] = {"refresh_token": rt, "access_token": at,
+                        "updated": time.strftime("%Y-%m-%d %H:%M")}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(store, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def sync_store_from_token_file():
+    """把 tokens.txt 里的凭据按 iat 新旧合并进令牌池，返回更新条数。
+
+    签到脚本以 wb_refresh_tokens.json 为准；只要两边不一致，就会出现
+    「界面显示登录成功、脚本却报 401 / 12153 revoked」。每次跑任务前对齐一次。
+    """
+    updated = 0
+    for line in read_token_lines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        phone, at, rt = (x.strip() for x in parts)
+        if rt and sync_refresh_store(phone, at, rt):
+            updated += 1
+    return updated
+
+
+def output_needs_relogin(text):
+    """从脚本输出判断凭据是否已被服务端吊销（需要重新登录，而不是重试）。"""
+    t = str(text or "")
+    return ("凭据失效" in t) or ("refresh token revoked" in t) \
+        or ("invalid_grant" in t) or ("401 后自动续期失败" in t)
+
+
 def upsert_token_line(phone, env_line):
-    """tokens.txt 里同手机号覆盖、否则追加"""
+    """tokens.txt 里同手机号覆盖、否则追加；同时同步令牌池"""
     existing = []
     if os.path.exists(TOKENS_FILE):
         try:
@@ -379,8 +519,14 @@ def upsert_token_line(phone, env_line):
         if kept and not kept[-1].endswith("\n"):
             kept[-1] += "\n"
         kept.append(env_line + "\n")
-    with open(TOKENS_FILE, "w", encoding="utf-8") as f:
+    tmp = TOKENS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(kept)
+    os.replace(tmp, TOKENS_FILE)
+    # 关键：同步令牌池，否则签到脚本仍用池里的旧 RT（401 / 12153 revoked）
+    parts = env_line.split(":", 2)
+    if len(parts) == 3:
+        sync_refresh_store(parts[0].strip(), parts[1].strip(), parts[2].strip())
     return replaced
 
 
@@ -1181,6 +1327,7 @@ def run_gui(selftest_page=None):
             self._q = queue.Queue()
             self._spinner = 0
             self._pages = {}
+            self._pending_rerun = False   # 凭据失效后重新登录完，自动重跑一次
 
             self.grid_columnconfigure(1, weight=1)
             self.grid_rowconfigure(0, weight=1)
@@ -1334,7 +1481,7 @@ def run_gui(selftest_page=None):
             self._log.see("end")
 
         def _refresh_status(self):
-            n = len(read_token_lines())
+            n = len(list_accounts())
             if hasattr(self, "_datadir_label"):
                 self._refresh_data_dir_ui()
             else:
@@ -1360,11 +1507,20 @@ def run_gui(selftest_page=None):
         def run_task(self, kind):
             if self._running:
                 return
-            if len(read_token_lines()) == 0:
+            if len(list_accounts()) == 0:
                 self._append_log("❌ 还没有配置任何账号：请到「账号」页点「添加账号」登录（推荐浏览器登录）\n")
                 self.show_page("账号")
                 return
             self._running = True
+            self._need_login = False
+            # 跑之前先对齐凭据：tokens.txt 里更新的 RT 合并进令牌池，
+            # 否则脚本会用池里被吊销的旧 RT（401 / 12153 revoked）
+            try:
+                fixed = sync_store_from_token_file()
+                if fixed:
+                    self._append_log("🔗 已把 %d 个账号的最新凭据同步到令牌池\n" % fixed)
+            except Exception:
+                pass
             self._btn_run.configure(state="disabled", text="运行中…")
             self._btn_refresh.configure(state="disabled")
             self._refresh_status()
@@ -1400,6 +1556,7 @@ def run_gui(selftest_page=None):
             code = proc.wait()
             text = "".join(chunk)
             ok = (code == 0)
+            self._need_login = output_needs_relogin(text)
             save_last_run(ok, "续期" if kind == "refresh" else "签到")
             try:
                 os.makedirs(LOG_DIR, exist_ok=True)
@@ -1434,6 +1591,16 @@ def run_gui(selftest_page=None):
             # 不要在这里再写一次 last_run：_pump_proc 已按任务类型记过，覆盖会把"签到"变成"任务"
             self._status_sub.configure(text="完成时间 %s（详情见上方日志）" % time.strftime("%H:%M:%S"))
             self._refresh_status_lastnote(ok)
+            # 凭据被服务端吊销（12153 revoked / 401）：脚本留下了记号，直接弹登录窗，
+            # 登录成功后自动重跑一次，用户不用自己判断该干什么
+            if getattr(self, "_need_login", False):
+                self._need_login = False
+                self._pending_rerun = True
+                self._status_main.configure(text="🔑 凭据已失效，需要重新登录",
+                                            text_color="#FCA5A5")
+                self._append_log("🔑 凭据已被服务端吊销（旧令牌不能再用），已自动打开登录窗口；\n"
+                                 "   用「浏览器登录」登一次，成功后会自动重跑签到。\n")
+                self.after(300, self.open_sms_dialog)
 
         def _refresh_status_lastnote(self, ok):
             last = load_last_run()
@@ -1488,24 +1655,27 @@ def run_gui(selftest_page=None):
         def _render_accounts(self):
             self._acc_list.configure(state="normal")
             self._acc_list.delete("1.0", "end")
-            lines = read_token_lines()
+            lines = list_accounts()
             if not lines:
                 self._acc_list.insert("end", "（还没有账号）\n\n点击右上角「＋ 添加账号」→「用浏览器登录（推荐）」，\n"
                                              "在浏览器里登录一次即可；成功后凭据自动保存，\n"
                                              "回「签到」页点「立即签到」就行。")
             else:
                 self._acc_list.insert("end", "共 %d 个账号：\n\n" % len(lines))
-                for i, line in enumerate(lines, 1):
-                    parts = line.split(":", 2)
-                    phone = parts[0] if parts else ""
-                    has_rt = "RT ✓" if len(parts) >= 3 and parts[2] else "仅 AT（需重新登录）"
-                    self._acc_list.insert("end", "  %d.  %s   （%s）\n" % (i, mask_phone(phone), has_rt))
+                for i, (phone, has_rt) in enumerate(lines, 1):
+                    self._acc_list.insert("end", "  %d.  %s   （%s）\n" % (
+                        i, mask_phone(phone), "RT ✓ 可续期" if has_rt else "仅 AT（需重新登录）"))
             self._acc_list.configure(state="disabled")
 
         def open_sms_dialog(self):
             def saved():
                 self._refresh_status()
                 self._render_accounts()   # 停留在账号页时立刻看到新账号，不用切页
+                if self._pending_rerun:
+                    self._pending_rerun = False
+                    self._append_log("🔁 已重新登录，正在自动重跑签到…\n")
+                    self.show_page("签到")
+                    self.after(600, lambda: self.run_task("checkin"))
             SmsDialog(self, on_saved=saved)
 
         # ── 页面3：设置 ──
@@ -1656,7 +1826,7 @@ def run_gui(selftest_page=None):
                 text=("⚠ " + DATA_DIR_WARNING + "\n当前：" if DATA_DIR_WARNING else "当前：") + DATA_DIR,
                 text_color=(C_WARN_FG if DATA_DIR_WARNING else C_FG_DIM))
             self._acc_label.configure(
-                text="已配置账号：%d 个\n数据目录：\n%s" % (len(read_token_lines()), DATA_DIR))
+                text="已配置账号：%d 个\n数据目录：\n%s" % (len(list_accounts()), DATA_DIR))
 
         def _pick_data_dir(self):
             if self._running:
@@ -1979,6 +2149,8 @@ def main():
     elif mode == "selftest-dialog":
         globals()["SELFTEST_DIALOG"] = True
         run_gui("账号")
+    elif mode == "page":          # 开发用：直接打开指定页面截图检查，不做任何任务
+        run_gui(argv[1] if len(argv) > 1 else "签到")
     elif mode == "selftest-login":
         globals()["SELFTEST_LOGIN_PHONE"] = argv[1] if len(argv) > 1 else ""
         startup_diagnostic()

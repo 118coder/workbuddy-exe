@@ -67,7 +67,7 @@ jobs:
             tag = $tag
             sha256 = $hash
             size = $size
-            notes = "新增浏览器登录（绕开短信风控），保留短信登录兜底；界面与日志完善"
+            notes = "修复「登录成功后仍报 401/12153 revoked」：凭据统一写入令牌池并按 iat 防回滚；失效时自动弹登录并重跑"
             exe_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/WorkBuddyDaily.exe"
           }
           $json = $meta | ConvertTo-Json -Depth 4
