@@ -1,0 +1,9 @@
+{
+  "build": 22,
+  "notes": "修复「登录成功后仍报 401/12153 revoked」：凭据统一写入令牌池并按 iat 防回滚；失效时自动弹登录并重跑",
+  "size": 15710123,
+  "version": "v2.3",
+  "sha256": "3171b577128117fae397d611c0466e54ae2553f952ab278d404d7cba07c59837",
+  "exe_url": "https://github.com/118coder/workbuddy-exe/releases/download/v2.3-build22/WorkBuddyDaily.exe",
+  "tag": "v2.3-build22"
+}
