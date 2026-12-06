@@ -826,6 +826,29 @@ def refresh_all(verbose=True):
                 at, nrt = refresh_one(rt, ent.get("access_token", ""))
             except Exception as e:
                 at, nrt = None, str(e)[:60]
+            if not at and "revoked" in str(nrt).lower():
+                # 令牌池里的 RT 被服务端吊销，而用户可能已经在环境变量里换了新的一行。
+                # 池子一旦存在就不会再从环境变量导入（_bootstrap_store 只在缺失时跑），
+                # 于是「换了 RT 还是失效」——这里显式回退一次（issue #71）。
+                env_rt = ""
+                try:
+                    for eu, eat, ert in _parse_env_tokens(
+                            os.environ.get("WORKBUDDY_REFRESH_TOKEN", "")):
+                        if not ert:
+                            continue
+                        if (eu and eu == user) or (eat and _token_user(eat) == user):
+                            env_rt = ert
+                            break
+                except Exception:
+                    env_rt = ""
+                if env_rt and env_rt != rt:
+                    if verbose:
+                        print("   🔄 %s 令牌池 RT 已吊销，改用环境变量里的新 RT 重试"
+                              % mask_phone(user))
+                    try:
+                        at, nrt = refresh_one(env_rt, ent.get("access_token", ""))
+                    except Exception as e:
+                        at, nrt = None, str(e)[:60]
             if at:
                 store[user] = {**ent, "refresh_token": nrt or rt, "access_token": at,
                                "updated": time.strftime("%Y-%m-%d %H:%M")}
@@ -1019,7 +1042,23 @@ def _refresh_account_once(acc, log):
             log("  ❌ 401 后自动续期异常: %s" % str(exc)[:80])
             return False
         if not access_token:
+            # 关键回退：令牌池里的 RT 可能已被服务端吊销（invalid_grant: refresh token revoked），
+            # 而用户刚在环境变量里换了新的 RT。上面为了协作会优先载入令牌池的旧值，
+            # 这里用「用户显式提供的 RT」再试一次，避免换了 RT 却仍用旧值续期（issue #71）。
+            fallback_rt = str(acc.get("refresh_token") or "")
+            if fallback_rt and fallback_rt != refresh_token:
+                log("  🔄 令牌池 RT 已失效（%s），改用环境变量提供的新 RT 重试"
+                    % str(next_refresh)[:60])
+                try:
+                    access_token, next_refresh = refresh_one(fallback_rt, acc.get("access_token", ""))
+                except Exception as exc:
+                    log("  ❌ 回退续期异常: %s" % str(exc)[:80])
+                    return False
+        if not access_token:
             log("  ❌ 401 后自动续期失败: %s" % str(next_refresh)[:100])
+            if "revoked" in str(next_refresh).lower():
+                log("     RT 被服务端吊销（revoked）：重新登录桌面端拿最新一行，"
+                    "并删除 wb_refresh_tokens.json 里该账号的旧记录再跑")
             return False
         # 即使非协作写入者在网络请求期间修改了文件，也不能回滚其更新。
         # 本程序的其他写入路径都持有同一把锁。
@@ -5199,6 +5238,47 @@ def _campaign_app_terminal(payload):
     return None, None
 
 
+# ── App 云端会话收尾 ──
+# 「解锁 App 强大能力」的判据是「真跑完一轮 App 云端对话」，跑完会在客户端会话列表
+# 里留下一条记录（标题由平台按内容生成，于是成了 "Simple greeting test"）。
+# 这里在判据轮询结束后尽力删掉会话；删不掉不影响任务本身（issue #70）。
+_CAMPAIGN_APP_PENDING_CLEANUP = []
+
+
+def _campaign_app_cleanup(meta, log):
+    """尽力删除 App 云端会话，返回是否删成功。"""
+    sid = str(meta.get("id") or meta.get("sessionId") or "")
+    tok = str(meta.get("token") or "")
+    uid = str(meta.get("uid") or "")
+    if not sid:
+        return False
+    sess = requests.Session()
+    sess.trust_env = False
+    attempts = (
+        ("POST", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s/delete" % sid),
+        ("DELETE", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s" % sid),
+        ("POST", CAMPAIGN_APP_HOST + "/v2/as/conversations/%s/close" % sid),
+    )
+    for method, url in attempts:
+        try:
+            kwargs = {"headers": _campaign_app_headers(tok, uid), "timeout": 20, "verify": True}
+            if method == "POST":
+                kwargs["json"] = {}
+            resp = sess.request(method, url, **kwargs)
+            if resp.status_code < 300:
+                log("      🧹 已清理 App 会话 %s" % sid[:12])
+                return True
+        except Exception:
+            continue
+    log("      ⚠️ App 会话清理未成功（不影响任务到账）")
+    return False
+
+
+def _campaign_app_flush_cleanup(log):
+    while _CAMPAIGN_APP_PENDING_CLEANUP:
+        _campaign_app_cleanup(_CAMPAIGN_APP_PENDING_CLEANUP.pop(0), log)
+
+
 def _campaign_app_chat(s, uid, nick, log, prompt=None):
     """app 任务：建会话 + 一次 ACP bootstrap 真跑完一轮对话（App 走的同一条路）。
 
@@ -5229,6 +5309,12 @@ def _campaign_app_chat(s, uid, nick, log, prompt=None):
         if not box:
             log("      ✗ 建会话失败：boxUrl 不是受信任的 HTTPS 官方域名")
             return False
+        # 记下会话元信息，等判据轮询完再清理（见 _campaign_app_cleanup）。
+        # 用 globals().setdefault 兜底：单测按源码装载该函数时，模块级列表不在命名空间里。
+        globals().setdefault("_CAMPAIGN_APP_PENDING_CLEANUP", []).append({
+            "id": sess.get("id") or sess.get("conversationId") or sess.get("sessionId") or "",
+            "token": box_tok, "uid": uid,
+        })
         info = {"ideType": "WorkBuddy_APP", "ideName": "app_cloud", "ideVersion": "2.8.0",
                 "extName": "WorkBuddy_APP", "extVersion": "2.8.0",
                 "machineId": _campaign_app_machine(uid), "userId": uid, "userNickname": nick}
@@ -5324,6 +5410,12 @@ def _campaign_fire(s, uid, nick, spec, task, log):
     if kind == "desktop":
         return _campaign_desktop_same(s, uid, nick, spec, task, log)
     if kind == "app":
+        # 这一类会真跑一轮云端对话（prompt 固定为「你只需要回复"Hi"」），
+        # 会在客户端留下大量 "Simple greeting test" 会话（issue #70）。
+        # 只想要积分、不想被对话记录刷屏的，可以关掉。
+        if _env_enabled("WORKBUDDY_SKIP_CAMPAIGN_APP", False):
+            log("      ⏭️ %s: WORKBUDDY_SKIP_CAMPAIGN_APP=1，跳过（不产生对话）" % task["label"])
+            return False
         return _campaign_app_chat(s, uid, nick, log)
     if kind == "chat":
         return mp_report(s, uid, nick, [mp_chat_event(uid, nick, None)],
@@ -5397,6 +5489,12 @@ def t_campaigns(s, uid, nick, log):
                 cur = _campaign_poll(s, uid, camp, code, target,
                                      tries=max(2, wait // poll),
                                      gap=poll, log=log)
+                # 判据已落库，此时清理 App 会话不会影响进度。
+                # 用 os.getenv 而非 _env_enabled：t_campaigns 会被单测按源码装载，
+                # 模块级 helper 不在那个命名空间里。
+                if (os.getenv("WORKBUDDY_CAMPAIGN_APP_CLEANUP", "1").strip().lower()
+                        not in ("0", "false", "no", "off")):
+                    _campaign_app_flush_cleanup(log)
             else:
                 # 最多补发「还差几次」，不做额外重发：判据延迟时宁可交给下一轮，
                 # 也不对官方活动多发事件。
