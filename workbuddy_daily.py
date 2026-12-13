@@ -649,8 +649,21 @@ def _account_identity(user, at="", rt=""):
     return "user:" + user if user else ""
 
 
+def _token_issued_at(tok):
+    """返回 JWT 签发时间 iat（无则 exp，再无则 0），用于判断两份 RT 谁更新。
+
+    重新登录会拿到更新鲜的 RT；轮换后的 store RT 也比旧环境变量更新鲜。
+    两者字符串不同、身份相同，靠签发时间决定该覆盖还是保留。
+    """
+    c = _jwt_claims(tok)
+    try:
+        return int(c.get("iat") or c.get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _parse_env_tokens(raw):
-    """解析环境变量：支持换行或 @ 分隔；每项返回 (手机号, AT, RT)。
+    """解析环境变量：支持换行、@ 或青龙同名变量拼接的 &；每项返回 (手机号, AT, RT)。
 
     合法形态（引号/首尾空格会被清理）：
       手机号:AT:RT      ← 推荐（AT 可留空 → 手机号::RT）
@@ -661,7 +674,7 @@ def _parse_env_tokens(raw):
     items = []
     if not raw:
         return items
-    for line in raw.replace("@", "\n").splitlines():
+    for line in raw.replace("@", "\n").replace("&", "\n").splitlines():
         line = line.strip().strip('"').strip("'").strip()
         if not line:
             continue
@@ -922,6 +935,7 @@ def auto_refresh():
                 if ident:
                     existing_identity.setdefault(ident, key)
             added = 0
+            changed = False
             for user, at, rt in _parse_env_tokens(env_rt):
                 if not (rt or at):
                     continue
@@ -930,6 +944,17 @@ def auto_refresh():
                     # 没有稳定身份：保留 store 里的现有账号，不用环境变量覆盖
                     continue
                 if ident in existing_identity:
+                    # 相同稳定身份：重新登录拿到的新 RT 应覆盖旧令牌池。
+                    # 用签发时间判断新旧，避免旧环境变量把已轮换的新 RT 又改回去。
+                    old_key = existing_identity[ident]
+                    ent = store.get(old_key)
+                    if (isinstance(ent, dict) and rt
+                            and rt != ent.get("refresh_token", "")
+                            and _token_issued_at(rt) > _token_issued_at(ent.get("refresh_token", ""))):
+                        ent["refresh_token"] = rt
+                        if at:
+                            ent["access_token"] = at
+                        changed = True
                     continue
                 key = user or (_token_user(at) if at else "env-%d" % (len(store) + 1))
                 if key in store:       # 同名但不是同一稳定身份：保留旧账号，另起键名
@@ -941,9 +966,15 @@ def auto_refresh():
                 store[key] = {"refresh_token": rt or "", "access_token": at or ""}
                 existing_identity[ident] = key
                 added += 1
-            if added:
+                changed = True
+            if changed:
                 _save_refresh_store(store)
-                print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
+                try:
+                    _rebuild_token_file(store)
+                except Exception as exc:
+                    print("⚠️ 令牌池已更新，但 AT 文件重建失败: %s" % str(exc)[:80])
+                if added:
+                    print("📝 从 WORKBUDDY_REFRESH_TOKEN 新增 %d 个账号的刷新令牌" % added)
         if not os.path.exists(REFRESH_STORE):
             return
         try:
