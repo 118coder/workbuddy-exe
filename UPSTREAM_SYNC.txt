@@ -1,2 +1,2 @@
-upstream_commit=6d9c7f58ad5bf8a68270546c0fd08a84a33d3ab7
-synced_at=2027-01-01T09:18:19Z
+upstream_commit=c5e03d4305479fcbaa82ee15a2ac981545e3d865
+synced_at=2027-01-02T08:47:42Z
